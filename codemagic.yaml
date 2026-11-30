@@ -1,0 +1,37 @@
+workflows:
+  ios-unsigned-ipa:
+    name: Build Shuttle Seat iOS IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install XcodeGen
+        script: |
+          brew install xcodegen
+      - name: Generate Xcode project
+        script: |
+          xcodegen generate
+      - name: Build unsigned iOS app
+        script: |
+          xcodebuild \
+            -project ShuttleSeat.xcodeproj \
+            -scheme ShuttleSeat \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/derived \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+      - name: Package unsigned IPA
+        script: |
+          mkdir -p build/ipa/Payload
+          cp -R build/derived/Build/Products/Release-iphoneos/ShuttleSeat.app build/ipa/Payload/
+          cd build/ipa
+          zip -r -q ../ShuttleSeat-unsigned.ipa Payload
+    artifacts:
+      - build/ShuttleSeat-unsigned.ipa
