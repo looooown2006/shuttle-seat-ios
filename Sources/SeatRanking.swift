@@ -20,8 +20,9 @@ enum SeatRanking {
             }
         }
 
-        var orderedPresets: [SeatPreference] = [.largeSpace, .frontRow]
-        for pref in plan.seatPreferences where !orderedPresets.contains(pref) {
+        let baseOrder = plan.seatPreferences.isEmpty ? SeatPreference.defaultOrder : plan.seatPreferences
+        var orderedPresets: [SeatPreference] = []
+        for pref in baseOrder where !orderedPresets.contains(pref) {
             orderedPresets.append(pref)
         }
         if !orderedPresets.contains(.random) {

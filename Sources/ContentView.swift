@@ -64,7 +64,7 @@ private struct WorkbenchView: View {
     @State private var seats: [SeatInfo] = []
     @State private var manualSeatA: SeatInfo?
     @State private var manualSeatB: SeatInfo?
-    @State private var editablePreferences: [SeatPreference] = [.window, .aisle, .door, .emergencyExit, .random]
+    @State private var editablePreferences: [SeatPreference] = SeatPreference.defaultOrder
 
     @State private var activeLoadingCount = 0
     @State private var lastLoadedDate = ""
@@ -97,11 +97,22 @@ private struct WorkbenchView: View {
                 if store.isKeepingAwake {
                     Section {
                         HStack(spacing: 10) {
-                            Image(systemName: "sun.max.fill").foregroundStyle(.yellow)
-                            Text("有待执行预约计划：当前已开启防锁屏常亮，请保持 App 在前台直到开放完成。")
+                            Image(systemName: store.isBackgroundKeepAliveRunning ? "waveform.circle.fill" : "sun.max.fill")
+                                .foregroundStyle(store.isBackgroundKeepAliveRunning ? .green : .yellow)
+                            Text(store.isBackgroundKeepAliveRunning
+                                 ? "后台熄屏保活运行中：切后台或锁屏也能准点预检并自动下单，完成后自动停止。"
+                                 : "有待执行预约计划：当前已开启防锁屏常亮，请保持 App 在前台直到开放完成。")
                                 .font(.footnote)
                         }
                     }
+                }
+
+                Section {
+                    Toggle("后台熄屏保活（静音音频）", isOn: $store.backgroundKeepAliveEnabled)
+                        .font(.subheadline)
+                    Text("开启后，存在待执行计划时自动静音保活，锁屏或切微信也能准点抢座；计划结束或取消后立刻停止。不打断听歌/通话。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 if !store.statusMessage.isEmpty {
@@ -268,7 +279,7 @@ private struct WorkbenchView: View {
                     .pickerStyle(.segmented)
 
                     if seatMode == .auto {
-                        Text("固定优先：大空间 21、22 → 前排 1、2，随后按下方顺序回退（点击右上角编辑可拖拽排序）：")
+                        Text("按下方顺序自动选座回退（含 21/22、1/2，点击右上角「编辑」可拖动调整全部顺序）：")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         ForEach(editablePreferences) { pref in
@@ -456,7 +467,7 @@ private struct WorkbenchView: View {
             try await store.createPlan(
                 mode: bookingMode,
                 seatMode: seatMode,
-                seatPreferences: [.largeSpace, .frontRow] + editablePreferences,
+                seatPreferences: editablePreferences,
                 accountAId: selectedAccountAId,
                 accountBId: bookingMode == .dual ? selectedAccountBId : nil,
                 route: route,

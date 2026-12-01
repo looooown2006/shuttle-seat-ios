@@ -87,8 +87,20 @@ private struct IsolatedOfficialLoginWebView: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         // Non-persistent data store guarantees strict cookie isolation between Account A and Account B.
         config.websiteDataStore = .nonPersistent()
-        // Force desktop content mode + desktop Chrome UA so official /wx/ shows QR login instead of "请在微信客户端打开".
-        config.defaultWebpagePreferences.preferredContentMode = .desktop
+        // Keep mobile viewport (do NOT force .desktop content mode) and inject responsive viewport meta
+        // so the QR code renders ~2.5x larger on iPhone while customUserAgent still triggers desktop QR login.
+        let viewportJS = """
+        (function() {
+          var meta = document.querySelector('meta[name="viewport"]');
+          if (!meta) {
+            meta = document.createElement('meta');
+            meta.name = 'viewport';
+            document.head.appendChild(meta);
+          }
+          meta.content = 'width=device-width, initial-scale=1.0, maximum-scale=3.0, user-scalable=yes';
+        })();
+        """
+        config.userContentController.addUserScript(WKUserScript(source: viewportJS, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.customUserAgent = Self.desktopUserAgent
         webView.navigationDelegate = context.coordinator

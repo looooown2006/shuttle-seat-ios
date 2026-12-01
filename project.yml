@@ -28,6 +28,8 @@ targets:
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+        UIBackgroundModes:
+          - audio
         LSApplicationQueriesSchemes:
           - weixin
           - weixinULAPI

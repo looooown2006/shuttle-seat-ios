@@ -76,7 +76,8 @@ final class ShuttleSeatTests: XCTestCase {
             vault: vault,
             stateDirectory: tempDir,
             autoStartScheduler: false,
-            enableNotifications: false
+            enableNotifications: false,
+            enableBackgroundAudio: false
         )
         return (store, vault)
     }
@@ -247,7 +248,7 @@ final class ShuttleSeatTests: XCTestCase {
         let now = Date()
         let plan = BookingPlan(
             id: "p1", mode: .dual, seatMode: .auto,
-            seatPreferences: [.door, .window, .random],
+            seatPreferences: [.frontRow, .door, .largeSpace, .window, .random],
             accountIds: ["official-A", "official-B"], accountSlots: [.A, .B], accountUserNos: ["U1", "U2"],
             manualSeats: [], routeId: "r1", routeLabel: "R", date: "2026-12-01", depart: "20:40",
             startSite: "A", endSite: "B", roadSite: "B", vehicleId: "v1", shiftId: "s1", shiftDirection: 1,
@@ -256,10 +257,10 @@ final class ShuttleSeatTests: XCTestCase {
         )
 
         let ranked = SeatRanking.rankSeats(seats: seats, plan: plan)
-        XCTAssertEqual(ranked.map(\.seq), [21, 22, 1, 5, 10])
+        XCTAssertEqual(ranked.map(\.seq), [1, 5, 21, 22, 10])
 
-        let rankedBlocked = SeatRanking.rankSeats(seats: seats, plan: plan, blockedSeqs: [21, 1])
-        XCTAssertEqual(rankedBlocked.map(\.seq), [22, 5, 10])
+        let rankedBlocked = SeatRanking.rankSeats(seats: seats, plan: plan, blockedSeqs: [1, 21])
+        XCTAssertEqual(rankedBlocked.map(\.seq), [5, 22, 10])
     }
 
     // MARK: - 4. Payment Validation & Beijing Opening Time
@@ -460,7 +461,7 @@ final class ShuttleSeatTests: XCTestCase {
 
         let accA = try await store.saveLogin(slot: .A, session: OfficialSession(sid: "sid-u100-123456", cookie: "sid=sid-u100-123456"))
         let openRoute = sampleRoute(openAt: Date().addingTimeInterval(-10))
-        try await store.createPlan(mode: .single, seatMode: .auto, seatPreferences: [.window, .random], accountAId: accA.id, accountBId: nil, route: openRoute, manualSeatA: nil, manualSeatB: nil)
+        try await store.createPlan(mode: .single, seatMode: .auto, seatPreferences: SeatPreference.defaultOrder, accountAId: accA.id, accountBId: nil, route: openRoute, manualSeatA: nil, manualSeatB: nil)
 
         XCTAssertEqual(submittedSeats, ["21", "22"])
         XCTAssertEqual(store.plans.first?.status, .completed)

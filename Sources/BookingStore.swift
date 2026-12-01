@@ -10,11 +10,22 @@ final class BookingStore: ObservableObject {
     @Published var statusMessage: String = ""
     @Published var isError: Bool = false
     @Published var isKeepingAwake: Bool = false
+    @Published var backgroundKeepAliveEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(backgroundKeepAliveEnabled, forKey: Self.bgKeepAlivePrefKey)
+            updateIdleTimer()
+        }
+    }
+    @Published var isBackgroundKeepAliveRunning: Bool = false
+
+    private static let bgKeepAlivePrefKey = "shuttle_seat_bg_keep_alive_enabled"
 
     let client: OfficialClient
     private let keychain: VaultStorage
     private let customStateDir: URL?
     private let enableNotifications: Bool
+    private let enableBackgroundAudio: Bool
+    private let keepAlive = BackgroundKeepAlive()
     private var schedulerTimer: Timer?
     private var tickRunning = false
     private var runningPlanIds = Set<String>()
@@ -32,12 +43,19 @@ final class BookingStore: ObservableObject {
         vault: VaultStorage = KeychainStore.shared,
         stateDirectory: URL? = nil,
         autoStartScheduler: Bool = true,
-        enableNotifications: Bool = true
+        enableNotifications: Bool = true,
+        enableBackgroundAudio: Bool = true
     ) {
         self.client = client
         self.keychain = vault
         self.customStateDir = stateDirectory
         self.enableNotifications = enableNotifications
+        self.enableBackgroundAudio = enableBackgroundAudio
+        if UserDefaults.standard.object(forKey: Self.bgKeepAlivePrefKey) == nil {
+            self.backgroundKeepAliveEnabled = true
+        } else {
+            self.backgroundKeepAliveEnabled = UserDefaults.standard.bool(forKey: Self.bgKeepAlivePrefKey)
+        }
         loadState()
         recoverInterruptedTasks()
         if enableNotifications {
@@ -261,6 +279,12 @@ final class BookingStore: ObservableObject {
         let hasActive = plans.contains { $0.status == .scheduled || $0.status == .running }
         UIApplication.shared.isIdleTimerDisabled = hasActive
         isKeepingAwake = hasActive
+        if enableBackgroundAudio && backgroundKeepAliveEnabled && hasActive {
+            keepAlive.start()
+        } else {
+            keepAlive.stop()
+        }
+        isBackgroundKeepAliveRunning = keepAlive.isRunning
     }
 
     func handleBecomeActive() {
