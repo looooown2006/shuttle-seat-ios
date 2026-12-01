@@ -36,7 +36,7 @@ jobs:
             -project ShuttleSeat.xcodeproj \
             -scheme ShuttleSeat \
             -sdk iphonesimulator \
-            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -destination "platform=iOS Simulator,id=$SIM_ID,arch=arm64" \
             -derivedDataPath build/test \
             CODE_SIGNING_ALLOWED=NO \
             test

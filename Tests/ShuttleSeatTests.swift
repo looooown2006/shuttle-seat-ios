@@ -359,7 +359,7 @@ final class ShuttleSeatTests: XCTestCase {
             try await store.createPlan(mode: .single, seatMode: .auto, seatPreferences: [.random], accountAId: accA.id, accountBId: nil, route: futureRoute, manualSeatA: nil, manualSeatB: nil)
             XCTFail("Expected duplicate active plan rejection")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("请勿重复创建"))
+            XCTAssertTrue(error.localizedDescription.contains("已有待执行计划"), "Actual error: \(error.localizedDescription)")
         }
     }
 
