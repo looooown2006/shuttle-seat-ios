@@ -4,14 +4,16 @@ import Foundation
 @MainActor
 final class BackgroundKeepAlive {
     private var player: AVAudioPlayer?
-    private var interruptionObserver: NSObjectProtocol?
+    private var observers: [NSObjectProtocol] = []
     private(set) var isRunning = false
 
     func start() {
         if isRunning {
             if player?.isPlaying != true {
                 try? AVAudioSession.sharedInstance().setActive(true)
-                player?.play()
+                if player?.play() != true {
+                    stop()
+                }
             }
             return
         }
@@ -19,24 +21,28 @@ final class BackgroundKeepAlive {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
-            let p = try AVAudioPlayer(data: Self.makeSilentWavData())
+            let p = try AVAudioPlayer(data: Self.makeSilentWavData(), fileTypeHint: AVFileType.wav.rawValue)
             p.numberOfLoops = -1
-            p.volume = 0.0
+            // PCM samples are all zeros (silent); non-zero gain avoids iOS treating stream as muted.
+            p.volume = 0.01
             p.prepareToPlay()
-            p.play()
+            guard p.play() else {
+                stop()
+                return
+            }
             player = p
             isRunning = true
-            observeInterruptions()
+            observeSessionEvents()
         } catch {
             stop()
         }
     }
 
     func stop() {
-        if let observer = interruptionObserver {
+        for observer in observers {
             NotificationCenter.default.removeObserver(observer)
-            interruptionObserver = nil
         }
+        observers.removeAll()
         player?.stop()
         player = nil
         if isRunning {
@@ -45,11 +51,22 @@ final class BackgroundKeepAlive {
         }
     }
 
-    private func observeInterruptions() {
-        guard interruptionObserver == nil else { return }
-        interruptionObserver = NotificationCenter.default.addObserver(
+    private func resumeIfRunning() {
+        guard isRunning else { return }
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try? session.setActive(true)
+        player?.play()
+    }
+
+    private func observeSessionEvents() {
+        guard observers.isEmpty else { return }
+        let center = NotificationCenter.default
+        let session = AVAudioSession.sharedInstance()
+
+        let interruption = center.addObserver(
             forName: AVAudioSession.interruptionNotification,
-            object: AVAudioSession.sharedInstance(),
+            object: session,
             queue: .main
         ) { [weak self] notification in
             guard let info = notification.userInfo,
@@ -57,11 +74,22 @@ final class BackgroundKeepAlive {
                   let type = AVAudioSession.InterruptionType(rawValue: typeValue),
                   type == .ended else { return }
             Task { @MainActor [weak self] in
-                guard let self, self.isRunning else { return }
-                try? AVAudioSession.sharedInstance().setActive(true)
-                self.player?.play()
+                self?.resumeIfRunning()
             }
         }
+
+        let routeChange = center.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isRunning, self.player?.isPlaying != true else { return }
+                self.resumeIfRunning()
+            }
+        }
+
+        observers = [interruption, routeChange]
     }
 
     /// Generates a 1-second 8kHz 16-bit mono silent PCM WAV in memory (no bundled audio file needed).

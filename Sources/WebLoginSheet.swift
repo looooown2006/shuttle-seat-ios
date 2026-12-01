@@ -95,7 +95,7 @@ private struct IsolatedOfficialLoginWebView: UIViewRepresentable {
           if (!meta) {
             meta = document.createElement('meta');
             meta.name = 'viewport';
-            document.head.appendChild(meta);
+            (document.head || document.documentElement).appendChild(meta);
           }
           meta.content = 'width=device-width, initial-scale=1.0, maximum-scale=3.0, user-scalable=yes';
         })();
