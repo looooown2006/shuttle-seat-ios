@@ -51,13 +51,16 @@ final class OfficialClient {
 
     private let session: URLSession
 
-    init(timeout: TimeInterval = 5.0) {
+    init(timeout: TimeInterval = 5.0, protocolClasses: [AnyClass]? = nil) {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = timeout
         config.timeoutIntervalForResource = timeout + 2.0
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
+        if let protocolClasses {
+            config.protocolClasses = protocolClasses
+        }
         self.session = URLSession(configuration: config)
     }
 
@@ -78,30 +81,44 @@ final class OfficialClient {
         return host == "pay.bucm.edu.cn" && (path.hasSuffix("/paypreservice/showselect") || path.hasSuffix("/paypreservice/showselect/"))
     }
 
+    private static let cookieNameDisallowed: Set<UInt32> = Set("()<>@,;:\\\"/[]?={}".unicodeScalars.map(\.value))
+
     static func parseSessionInput(_ raw: String) throws -> OfficialSession {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: #"^(?i)cookie\s*:\s*"#, with: "", options: .regularExpression)
         guard !trimmed.isEmpty else { throw GatewayError("请粘贴官方 Cookie 或 sid") }
+        guard trimmed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value <= 0x7E }) else {
+            throw GatewayError("Cookie 或 sid 包含非法控制字符或非 ASCII 字符")
+        }
         if !trimmed.contains("=") {
-            guard isValidSid(trimmed) else { throw GatewayError("sid 格式无效") }
+            guard isValidSid(trimmed) else { throw GatewayError("sid 格式无效，请重新复制") }
             return OfficialSession(sid: trimmed, cookie: "sid=\(trimmed)")
         }
         var pairs: [(String, String)] = []
         var byName: [String: String] = [:]
         for part in trimmed.split(separator: ";") {
-            let text = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = part.trimmingCharacters(in: .whitespaces)
+            guard !text.isEmpty else { continue }
             guard let eq = text.firstIndex(of: "=") else { continue }
             let name = String(text[..<eq]).trimmingCharacters(in: .whitespaces)
             let value = String(text[text.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
-            if !name.isEmpty, !value.isEmpty {
-                pairs.append((name, value))
-                byName[name] = value
+            guard isValidCookieName(name) else {
+                throw GatewayError("Cookie 名称包含非法字符")
             }
+            if value.isEmpty { continue }
+            guard isValidCookieValue(value) else {
+                throw GatewayError("Cookie 值包含非法字符")
+            }
+            pairs.append((name, value))
+            byName[name] = value
         }
         guard let sid = extractSid(from: byName) else {
             throw GatewayError("未找到官方 sid，请确认已复制完整的 zhhq.bucm.edu.cn Cookie")
         }
         let cookieHeader = pairs.map { "\($0.0)=\($0.1)" }.joined(separator: "; ")
+        guard isValidCookieHeader(cookieHeader) else {
+            throw GatewayError("Cookie 校验失败，请重新复制完整的官方 Cookie")
+        }
         return OfficialSession(sid: sid, cookie: cookieHeader)
     }
 
@@ -122,15 +139,52 @@ final class OfficialClient {
     }
 
     static func isValidSid(_ sid: String) -> Bool {
-        !sid.isEmpty && sid.count <= 4096 && !sid.contains(";") && !sid.contains("\r") && !sid.contains("\n")
+        guard !sid.isEmpty, sid.count <= 4096 else { return false }
+        return sid.unicodeScalars.allSatisfy { scalar in
+            scalar.value >= 0x21 && scalar.value <= 0x7E && scalar.value != 0x3B
+        }
+    }
+
+    static func isValidCookieName(_ name: String) -> Bool {
+        guard !name.isEmpty, name.count <= 256 else { return false }
+        return name.unicodeScalars.allSatisfy { scalar in
+            scalar.value >= 0x21 && scalar.value <= 0x7E && !cookieNameDisallowed.contains(scalar.value)
+        }
+    }
+
+    static func isValidCookieValue(_ value: String) -> Bool {
+        guard !value.isEmpty, value.count <= 4096 else { return false }
+        return value.unicodeScalars.allSatisfy { scalar in
+            scalar.value >= 0x21 && scalar.value <= 0x7E && scalar.value != 0x3B
+        }
+    }
+
+    static func isValidCookieHeader(_ cookieHeader: String) -> Bool {
+        guard !cookieHeader.isEmpty, cookieHeader.count <= 8192 else { return false }
+        guard cookieHeader.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value <= 0x7E }) else {
+            return false
+        }
+        let parts = cookieHeader.split(separator: ";", omittingEmptySubsequences: false)
+        guard !parts.isEmpty else { return false }
+        for part in parts {
+            let text = part.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+            guard let eq = text.firstIndex(of: "=") else { return false }
+            let name = String(text[..<eq])
+            let value = String(text[text.index(after: eq)...])
+            guard isValidCookieName(name), isValidCookieValue(value) else { return false }
+        }
+        return true
     }
 
     func gateway(session auth: OfficialSession, service: String, params: [String: String] = [:], mutating: Bool = false) async throws -> Any {
-        var components = URLComponents(string: Self.baseURLString + Self.gatewayPath)!
-        var queryItems = [URLQueryItem(name: "service", value: service)]
-        if !auth.sid.isEmpty {
-            queryItems.append(URLQueryItem(name: "sid", value: auth.sid))
+        guard Self.isValidSid(auth.sid), Self.isValidCookieHeader(auth.cookie) else {
+            throw GatewayError("官方会话 Cookie 或 sid 无效，请重新登录")
         }
+        var components = URLComponents(string: Self.baseURLString + Self.gatewayPath)!
+        var queryItems = [
+            URLQueryItem(name: "service", value: service),
+            URLQueryItem(name: "sid", value: auth.sid)
+        ]
         for (key, value) in params.sorted(by: { $0.key < $1.key }) {
             queryItems.append(URLQueryItem(name: key, value: value))
         }
@@ -174,7 +228,9 @@ final class OfficialClient {
             throw GatewayError("官方接口响应不是有效 JSON", resultUnknown: mutating)
         }
 
-        let code = intValue(json["code"]) ?? -1
+        guard let code = intValue(json["code"]) else {
+            throw GatewayError("官方接口响应缺少有效 code", resultUnknown: mutating)
+        }
         if code != 0 {
             let message = stringValue(json["message"]) ?? stringValue(json["msg"]) ?? stringValue(json["error"]) ?? "官方接口错误 \(code)"
             throw GatewayError(message, code: String(code), retryable: false, resultUnknown: false)
@@ -270,18 +326,32 @@ final class OfficialClient {
         for row in rows {
             let rowSeq = intValue(row["row_seq"]) ?? 0
             let storySeq = intValue(row["story_seq"]) ?? 1
-            let nearDoor = sides.contains { side in
+            let doorSides = sides.filter { side in
                 let block = row[side] as? [String: Any]
                 return stringValue(block?["is_door"]) == "1"
             }
-            let nearEmergencyExit = sides.contains { side in
+            let stairSides = sides.filter { side in
                 let block = row[side] as? [String: Any]
                 return stringValue(block?["is_stair"]) == "1"
+            }
+            // Official bus payloads place doors/stairs on an empty-seat side block (seat_list: []).
+            // Apply row-level fallback only when the marked side has no seats; otherwise scope to that side.
+            let rowHasEmptyDoorSide = doorSides.contains { side in
+                let block = row[side] as? [String: Any]
+                let list = block?["seat_list"] as? [[String: Any]] ?? []
+                return list.isEmpty
+            }
+            let rowHasEmptyStairSide = stairSides.contains { side in
+                let block = row[side] as? [String: Any]
+                let list = block?["seat_list"] as? [[String: Any]] ?? []
+                return list.isEmpty
             }
 
             for side in sides {
                 guard let block = row[side] as? [String: Any],
                       let seatList = block["seat_list"] as? [[String: Any]] else { continue }
+                let nearDoor = doorSides.contains(side) || rowHasEmptyDoorSide
+                let nearEmergencyExit = stairSides.contains(side) || rowHasEmptyStairSide
                 for (index, seat) in seatList.enumerated() {
                     guard let seq = intValue(seat["seat_seq"]), seq > 0 else { continue }
                     let isWindow = side == "left" ? (index == seatList.count - 1) : (side == "right" ? index == 0 : false)
@@ -297,6 +367,7 @@ final class OfficialClient {
                         officialSeatDesc: officialDesc,
                         available: available,
                         row: rowSeq,
+                        storySeq: storySeq,
                         side: side,
                         isWindow: isWindow,
                         isAisle: isAisle,
@@ -361,9 +432,12 @@ final class OfficialClient {
         let (u, f) = try await (userBody, fareBody)
         let uDict = u as? [String: Any]
         let fDict = f as? [String: Any]
+        guard let liveUserNo = stringValue(uDict?["user_no"]) ?? stringValue(uDict?["userNo"]), !liveUserNo.isEmpty else {
+            throw GatewayError("官方会话用户信息缺失，请重新登录")
+        }
         return PreparedBooking(
-            userNo: stringValue(uDict?["user_no"]) ?? account.userNo,
-            phone: stringValue(uDict?["phone"]) ?? account.phone,
+            userNo: liveUserNo,
+            phone: stringValue(uDict?["phone"]) ?? stringValue(uDict?["mobile"]) ?? account.phone,
             fareFen: intValue(fDict?["fare"])
         )
     }
@@ -428,8 +502,8 @@ final class OfficialClient {
             } else {
                 handoff = PaymentHandoffData(paymentUrl: paymentUrl, formData: formData)
             }
-        } else if formData != nil {
-            paymentError = "官方未返回可用支付目标，不能生成付款页"
+        } else {
+            paymentError = "官方未返回可用支付目标，请前往官方账号核对支付"
         }
         return BookingResult(orderId: orderId, paymentHandoff: handoff, paymentError: paymentError, fareFen: prepared.fareFen)
     }
@@ -487,13 +561,18 @@ final class OfficialClient {
 
     private func stringValue(_ value: Any?) -> String? {
         if let s = value as? String { return s.isEmpty ? nil : s }
-        if let n = value as? NSNumber { return n.stringValue }
+        if let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { return n.stringValue }
         return nil
     }
 
     private func intValue(_ value: Any?) -> Int? {
-        if let i = value as? Int { return i }
-        if let n = value as? NSNumber { return n.intValue }
+        if let n = value as? NSNumber {
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+            let d = n.doubleValue
+            guard d.isFinite, d.rounded(.towardZero) == d,
+                  d >= Double(Int.min), d <= Double(Int.max) else { return nil }
+            return Int(d)
+        }
         if let s = value as? String { return Int(s) }
         return nil
     }

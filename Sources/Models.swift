@@ -130,12 +130,15 @@ struct SeatInfo: Codable, Identifiable, Equatable {
     let officialSeatDesc: String
     let available: Bool
     let row: Int
+    let storySeq: Int?
     let side: String
     let isWindow: Bool
     let isAisle: Bool
     let nearDoor: Bool
     let nearEmergencyExit: Bool
     var selectionPreference: SeatPreference?
+
+    var effectiveStory: Int { storySeq ?? 1 }
 }
 
 enum PlanStatus: String, Codable {
@@ -153,6 +156,7 @@ struct BookingPlan: Codable, Identifiable, Equatable {
     let seatPreferences: [SeatPreference]
     let accountIds: [String]
     let accountSlots: [AccountSlot]
+    let accountUserNos: [String]?
     let manualSeats: [SeatInfo]
     let routeId: String
     let routeLabel: String
@@ -275,6 +279,7 @@ enum BeijingTime {
     static func todayString(now: Date = Date()) -> String {
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = timeZone
         formatter.dateFormat = "yyyy-MM-dd"
         return formatter.string(from: now)
@@ -284,6 +289,7 @@ enum BeijingTime {
         guard let date else { return "未记录" }
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = timeZone
         formatter.dateFormat = "MM-dd HH:mm:ss"
         return formatter.string(from: date)

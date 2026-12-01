@@ -1,7 +1,13 @@
 import Foundation
 import Security
 
-final class KeychainStore {
+protocol VaultStorage {
+    func save<T: Encodable>(_ value: T, key: String) throws
+    func load<T: Decodable>(_ type: T.Type, key: String) -> T?
+    func delete(key: String)
+}
+
+final class KeychainStore: VaultStorage {
     static let shared = KeychainStore()
     private let service = "com.shuttleseat.ios.vault"
 
@@ -14,13 +20,21 @@ final class KeychainStore {
             kSecAttrService as String: service,
             kSecAttrAccount as String: key
         ]
-        SecItemDelete(query as CFDictionary)
+        let updateFields: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, updateFields as CFDictionary)
+        if updateStatus == errSecSuccess { return }
+        if updateStatus != errSecItemNotFound {
+            throw NSError(domain: "KeychainStore", code: Int(updateStatus), userInfo: [NSLocalizedDescriptionKey: "Keychain 更新失败 (\(updateStatus))"])
+        }
         var attributes = query
         attributes[kSecValueData as String] = data
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let status = SecItemAdd(attributes as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw NSError(domain: "KeychainStore", code: Int(status), userInfo: [NSLocalizedDescriptionKey: "Keychain 保存失败 (\(status))"])
+        let addStatus = SecItemAdd(attributes as CFDictionary, nil)
+        guard addStatus == errSecSuccess else {
+            throw NSError(domain: "KeychainStore", code: Int(addStatus), userInfo: [NSLocalizedDescriptionKey: "Keychain 保存失败 (\(addStatus))"])
         }
     }
 

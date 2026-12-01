@@ -6,7 +6,7 @@ options:
   xcodeVersion: "16.0"
 settings:
   base:
-    SWIFT_VERSION: "5.9"
+    SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1"
     MARKETING_VERSION: "1.0.0"
     CURRENT_PROJECT_VERSION: "1"
@@ -31,6 +31,8 @@ targets:
         LSApplicationQueriesSchemes:
           - weixin
           - weixinULAPI
+          - wxwork
+          - wxworkrdm
           - alipay
           - alipays
         NSAppTransportSecurity:
@@ -39,5 +41,22 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.shuttleseat.ios
         GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_STYLE: Manual
+        DEVELOPMENT_TEAM: ""
+    scheme:
+      testTargets:
+        - ShuttleSeatTests
+  ShuttleSeatTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Tests
+    dependencies:
+      - target: ShuttleSeat
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.shuttleseat.ios.tests
+        GENERATE_INFOPLIST_FILE: YES
         CODE_SIGN_STYLE: Manual
         DEVELOPMENT_TEAM: ""

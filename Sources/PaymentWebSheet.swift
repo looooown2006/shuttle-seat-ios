@@ -6,11 +6,30 @@ struct PaymentWebSheet: View {
     let handoff: PaymentHandoffData
     @Environment(\.dismiss) private var dismiss
     @State private var confirmed = false
+    @State private var openAppError: String?
+
+    private var isTrustedPaymentTarget: Bool {
+        OfficialClient.isTrustedPaymentURL(handoff.paymentUrl)
+    }
 
     var body: some View {
         NavigationStack {
             Group {
-                if !confirmed {
+                if !isTrustedPaymentTarget {
+                    VStack(spacing: 14) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .font(.system(size: 44))
+                            .foregroundStyle(.red)
+                        Text("支付链接未通过域名校验")
+                            .font(.title3.bold())
+                        Text("检测到非受信任的支付目标，已阻止打开，请前往官方账号核对支付。")
+                            .font(.footnote)
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal)
+                    }
+                    .padding()
+                } else if !confirmed {
                     VStack(spacing: 18) {
                         Image(systemName: "creditcard.fill")
                             .font(.system(size: 44))
@@ -36,7 +55,19 @@ struct PaymentWebSheet: View {
                     }
                     .padding()
                 } else {
-                    PaymentGatewayWebView(handoff: handoff)
+                    VStack(spacing: 0) {
+                        if let openAppError {
+                            Text(openAppError)
+                                .font(.footnote)
+                                .foregroundStyle(.red)
+                                .padding(10)
+                                .frame(maxWidth: .infinity)
+                                .background(Color.red.opacity(0.12))
+                        }
+                        PaymentGatewayWebView(handoff: handoff) { err in
+                            openAppError = err
+                        }
+                    }
                 }
             }
             .navigationTitle("官方支付交接")
@@ -52,9 +83,10 @@ struct PaymentWebSheet: View {
 
 private struct PaymentGatewayWebView: UIViewRepresentable {
     let handoff: PaymentHandoffData
+    let onOpenAppFailed: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(onOpenAppFailed: onOpenAppFailed)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -62,6 +94,10 @@ private struct PaymentGatewayWebView: UIViewRepresentable {
         config.websiteDataStore = .nonPersistent()
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
+
+        guard OfficialClient.isTrustedPaymentURL(handoff.paymentUrl) else {
+            return webView
+        }
 
         if let form = handoff.formData {
             let html = """
@@ -96,22 +132,34 @@ private struct PaymentGatewayWebView: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate {
+        private let onOpenAppFailed: (String) -> Void
+
+        init(onOpenAppFailed: @escaping (String) -> Void) {
+            self.onOpenAppFailed = onOpenAppFailed
+        }
+
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             guard let url = navigationAction.request.url else {
-                decisionHandler(.allow)
+                decisionHandler(.cancel)
                 return
             }
             let scheme = url.scheme?.lowercased() ?? ""
             if ["weixin", "weixinulapi", "alipay", "alipays"].contains(scheme) {
-                UIApplication.shared.open(url)
+                UIApplication.shared.open(url) { [weak self] success in
+                    if !success {
+                        DispatchQueue.main.async {
+                            self?.onOpenAppFailed("无法拉起微信或支付宝，请确认手机已安装对应 App。")
+                        }
+                    }
+                }
                 decisionHandler(.cancel)
                 return
             }
-            if !["http", "https", "about"].contains(scheme) {
-                decisionHandler(.cancel)
+            if ["http", "https", "about"].contains(scheme) {
+                decisionHandler(.allow)
                 return
             }
-            decisionHandler(.allow)
+            decisionHandler(.cancel)
         }
     }
 }

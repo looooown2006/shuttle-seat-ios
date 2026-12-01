@@ -1,0 +1,555 @@
+import Foundation
+import XCTest
+@testable import ShuttleSeat
+
+private final class InMemoryVault: VaultStorage {
+    private var storage: [String: Data] = [:]
+
+    func save<T: Encodable>(_ value: T, key: String) throws {
+        storage[key] = try JSONEncoder().encode(value)
+    }
+
+    func load<T: Decodable>(_ type: T.Type, key: String) -> T? {
+        guard let data = storage[key] else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
+    }
+
+    func delete(key: String) {
+        storage.removeValue(forKey: key)
+    }
+}
+
+private final class MockURLProtocol: URLProtocol {
+    static var handler: ((URLRequest) throws -> (Int, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler, let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        do {
+            let (status, data) = try handler(request)
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: status,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json; charset=utf-8"]
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+final class ShuttleSeatTests: XCTestCase {
+    private var tempDir: URL!
+
+    override func setUpWithError() throws {
+        tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("shuttle-seat-tests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        MockURLProtocol.handler = nil
+    }
+
+    override func tearDownWithError() throws {
+        MockURLProtocol.handler = nil
+        if let tempDir {
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+    }
+
+    private func makeClient() -> OfficialClient {
+        OfficialClient(timeout: 3.0, protocolClasses: [MockURLProtocol.self])
+    }
+
+    @MainActor
+    private func makeStore(vault: InMemoryVault = InMemoryVault()) -> (BookingStore, InMemoryVault) {
+        let store = BookingStore(
+            client: makeClient(),
+            vault: vault,
+            stateDirectory: tempDir,
+            autoStartScheduler: false,
+            enableNotifications: false
+        )
+        return (store, vault)
+    }
+
+    private func jsonData(_ object: Any) -> Data {
+        try! JSONSerialization.data(withJSONObject: object)
+    }
+
+    private func queryParam(_ request: URLRequest, _ name: String) -> String? {
+        guard let url = request.url, let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        return comps.queryItems?.first { $0.name == name }?.value
+    }
+
+    private func sampleRoute(openAt: Date, date: String = "2026-12-01", depart: String = "20:40", shiftId: String = "shift-1") -> RouteShift {
+        RouteShift(
+            id: shiftId,
+            shiftId: shiftId,
+            vehicleId: "veh-1",
+            shiftDirection: 1,
+            canMendCode: "2",
+            date: date,
+            depart: depart,
+            label: "京A001 · 良乡 → 和平街",
+            startSite: "良乡",
+            endSite: "和平街",
+            roadSite: "和平街",
+            startSiteId: "s1",
+            endSiteId: "s2",
+            startSiteNum: 1,
+            endSiteNum: 2,
+            vehicleName: "京A001",
+            availableCount: 40,
+            canBook: true,
+            officialOpenAt: openAt,
+            bookingWindowNotOpen: openAt > Date(),
+            bookingWindowClosed: false,
+            shiftEnableBookToday: true,
+            shiftExpired: false,
+            shiftBookedUp: false
+        )
+    }
+
+    // MARK: - 1. SID & Cookie Parsing
+
+    func testIsValidSidAcceptsLongJwtAndBase64TokensAndRejectsControlChars() {
+        let jwtLike = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1aWQiOiIxMDAxIiwibmFtZSI6InRlc3QifQ.sig+base64/ok=="
+        XCTAssertGreaterThan(jwtLike.count, 64)
+        XCTAssertTrue(OfficialClient.isValidSid(jwtLike))
+        XCTAssertTrue(OfficialClient.isValidSid("short123"))
+        XCTAssertFalse(OfficialClient.isValidSid(""))
+        XCTAssertFalse(OfficialClient.isValidSid("bad;sid"))
+        XCTAssertFalse(OfficialClient.isValidSid("bad\rsid"))
+        XCTAssertFalse(OfficialClient.isValidSid("bad\nsid"))
+        XCTAssertFalse(OfficialClient.isValidSid("bad sid"))
+    }
+
+    func testParseSessionInputSkipsEmptyCookieAndExtractsNestedUserInfoSid() throws {
+        let encodedUserInfo = "%22%7B%5C%22sid%5C%22%3A%5C%22nested-sid-value-123456%5C%22%7D%22"
+            .replacingOccurrences(of: "%5C%22", with: "%22")
+        let raw = "Cookie: empty_flag=; foo=bar; user_info=\(encodedUserInfo)"
+        let session = try OfficialClient.parseSessionInput(raw)
+        XCTAssertEqual(session.sid, "nested-sid-value-123456")
+        XCTAssertTrue(session.cookie.contains("foo=bar"))
+        XCTAssertFalse(session.cookie.contains("empty_flag="))
+
+        let bare = try OfficialClient.parseSessionInput("bare.jwt.token+ok==")
+        XCTAssertEqual(bare.sid, "bare.jwt.token+ok==")
+        XCTAssertEqual(bare.cookie, "sid=bare.jwt.token+ok==")
+    }
+
+    // MARK: - 2. Gateway Exact Integer Code & Bool Coercion Protection
+
+    func testGatewayRejectsBooleanFloatAndMissingCodes() async {
+        let client = makeClient()
+        let session = OfficialSession(sid: "valid-sid-123456", cookie: "sid=valid-sid-123456")
+
+        let invalidPayloads: [String] = [
+            #"{"code": false, "body": {}}"#,
+            #"{"code": true, "body": {}}"#,
+            #"{"code": 0.5, "body": {}}"#,
+            #"{"body": {}}"#
+        ]
+
+        for payload in invalidPayloads {
+            MockURLProtocol.handler = { _ in (200, Data(payload.utf8)) }
+            do {
+                _ = try await client.gateway(session: session, service: "web.whimbrel.usns.reservation.vehicle.add", mutating: true)
+                XCTFail("Expected gateway error for payload: \(payload)")
+            } catch let error as GatewayError {
+                XCTAssertTrue(error.resultUnknown, "Mutating malformed code must stay resultUnknown for: \(payload)")
+            } catch {
+                XCTFail("Unexpected error type: \(error)")
+            }
+        }
+    }
+
+    // MARK: - 3. Seat Parsing & Ranking
+
+    func testSeatParsingFollowsOfficialBookableContractAndStorySeq() async throws {
+        let client = makeClient()
+        let session = OfficialSession(sid: "valid-sid-123456", cookie: "sid=valid-sid-123456")
+        MockURLProtocol.handler = { _ in
+            let payload: [String: Any] = [
+                "code": 0,
+                "body": [
+                    "story_count": 2,
+                    "row_list": [
+                        [
+                            "story_seq": 1,
+                            "row_seq": 1,
+                            "left": [
+                                "is_door": "1",
+                                "seat_list": [
+                                    ["seat_seq": 1, "seat_desc": "1座", "bookable": "1"],
+                                    ["seat_seq": 2, "seat_desc": "2座", "bookable": "2"]
+                                ]
+                            ],
+                            "right": [
+                                "is_stair": "1",
+                                "seat_list": []
+                            ]
+                        ],
+                        [
+                            "story_seq": 2,
+                            "row_seq": 1,
+                            "left": [
+                                "seat_list": [
+                                    ["seat_seq": 21, "seat_desc": "21座", "bookable": "1"]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+            return (200, self.jsonData(payload))
+        }
+
+        let seats = try await client.fetchSeats(
+            session: session,
+            vehicleId: "v1",
+            shiftId: "s1",
+            shiftDirection: 1,
+            date: "2026-12-01",
+            startSiteId: "a",
+            endSiteId: "b"
+        )
+        XCTAssertEqual(seats.count, 3)
+        let s1 = try XCTUnwrap(seats.first { $0.seq == 1 })
+        let s2 = try XCTUnwrap(seats.first { $0.seq == 2 })
+        let s21 = try XCTUnwrap(seats.first { $0.seq == 21 })
+        XCTAssertTrue(s1.available)
+        XCTAssertFalse(s2.available)
+        XCTAssertEqual(s1.effectiveStory, 1)
+        XCTAssertEqual(s21.effectiveStory, 2)
+        XCTAssertTrue(s1.nearDoor)
+        XCTAssertTrue(s1.nearEmergencyExit)
+        XCTAssertTrue(s21.officialSeatDesc.contains("第2层车厢"))
+    }
+
+    func testSeatRankingPrioritizes21_22Then1_2ThenCustomPreferencesAndRespectsBlocked() {
+        let seats = [
+            SeatInfo(seq: 10, label: "10", officialSeatDesc: "10", available: true, row: 3, storySeq: 1, side: "left", isWindow: true, isAisle: false, nearDoor: false, nearEmergencyExit: false, selectionPreference: nil),
+            SeatInfo(seq: 1, label: "1", officialSeatDesc: "1", available: true, row: 1, storySeq: 1, side: "left", isWindow: false, isAisle: true, nearDoor: false, nearEmergencyExit: false, selectionPreference: nil),
+            SeatInfo(seq: 22, label: "22", officialSeatDesc: "22", available: true, row: 6, storySeq: 1, side: "right", isWindow: true, isAisle: false, nearDoor: false, nearEmergencyExit: false, selectionPreference: nil),
+            SeatInfo(seq: 21, label: "21", officialSeatDesc: "21", available: true, row: 6, storySeq: 1, side: "left", isWindow: true, isAisle: false, nearDoor: false, nearEmergencyExit: false, selectionPreference: nil),
+            SeatInfo(seq: 5, label: "5", officialSeatDesc: "5", available: true, row: 2, storySeq: 1, side: "left", isWindow: false, isAisle: true, nearDoor: true, nearEmergencyExit: false, selectionPreference: nil)
+        ]
+        let now = Date()
+        let plan = BookingPlan(
+            id: "p1", mode: .dual, seatMode: .auto,
+            seatPreferences: [.door, .window, .random],
+            accountIds: ["official-A", "official-B"], accountSlots: [.A, .B], accountUserNos: ["U1", "U2"],
+            manualSeats: [], routeId: "r1", routeLabel: "R", date: "2026-12-01", depart: "20:40",
+            startSite: "A", endSite: "B", roadSite: "B", vehicleId: "v1", shiftId: "s1", shiftDirection: 1,
+            canMendCode: "2", startSiteId: "1", endSiteId: "2", startSiteNum: 1, endSiteNum: 2,
+            officialOpenAt: now, preflightAt: now, status: .scheduled, error: nil, createdAt: now, updatedAt: now
+        )
+
+        let ranked = SeatRanking.rankSeats(seats: seats, plan: plan)
+        XCTAssertEqual(ranked.map(\.seq), [21, 22, 1, 5, 10])
+
+        let rankedBlocked = SeatRanking.rankSeats(seats: seats, plan: plan, blockedSeqs: [21, 1])
+        XCTAssertEqual(rankedBlocked.map(\.seq), [22, 5, 10])
+    }
+
+    // MARK: - 4. Payment Validation & Beijing Opening Time
+
+    func testBookFlagsMissingPaymentUrlAndUntrustedHostAndAcceptsOfficialShowselect() async throws {
+        let client = makeClient()
+        let session = OfficialSession(sid: "valid-sid-123456", cookie: "sid=valid-sid-123456")
+        let account = AccountRecord(id: "official-A", slot: .A, displayName: "A", userNo: "U1", phone: "13800000001", loggedInAt: Date())
+        let now = Date()
+        let plan = BookingPlan(
+            id: "p1", mode: .single, seatMode: .auto, seatPreferences: [.random],
+            accountIds: ["official-A"], accountSlots: [.A], accountUserNos: ["U1"],
+            manualSeats: [], routeId: "r1", routeLabel: "R", date: "2026-12-01", depart: "20:40",
+            startSite: "A", endSite: "B", roadSite: "B", vehicleId: "v1", shiftId: "s1", shiftDirection: 1,
+            canMendCode: "2", startSiteId: "1", endSiteId: "2", startSiteNum: 1, endSiteNum: 2,
+            officialOpenAt: now, preflightAt: now, status: .scheduled, error: nil, createdAt: now, updatedAt: now
+        )
+        let seat = SeatInfo(seq: 21, label: "21", officialSeatDesc: "第6排 · 第21座", available: true, row: 6, storySeq: 1, side: "left", isWindow: true, isAisle: false, nearDoor: false, nearEmergencyExit: false, selectionPreference: .largeSpace)
+        let prepared = PreparedBooking(userNo: "U1", phone: "13800000001", fareFen: 500)
+
+        // Missing payment URL entirely -> must produce paymentError
+        MockURLProtocol.handler = { _ in
+            (200, self.jsonData(["code": 0, "body": ["order_id": "ORD-1"]]))
+        }
+        let missingRes = try await client.book(session: session, account: account, plan: plan, seat: seat, prepared: prepared)
+        XCTAssertEqual(missingRes.orderId, "ORD-1")
+        XCTAssertNil(missingRes.paymentHandoff)
+        XCTAssertNotNil(missingRes.paymentError)
+
+        // Untrusted host -> blocked
+        MockURLProtocol.handler = { _ in
+            (200, self.jsonData(["code": 0, "body": ["order_id": "ORD-2", "trade_url": "https://evil.example/pay"]]))
+        }
+        let evilRes = try await client.book(session: session, account: account, plan: plan, seat: seat, prepared: prepared)
+        XCTAssertNil(evilRes.paymentHandoff)
+        XCTAssertTrue(evilRes.paymentError?.contains("未验证") == true)
+
+        // Official pay.bucm.edu.cn/PayPreService/showselect with complete fields -> accepted
+        MockURLProtocol.handler = { _ in
+            (200, self.jsonData([
+                "code": 0,
+                "body": [
+                    "order_id": "ORD-3",
+                    "prepay": [
+                        "trade_url": "https://pay.bucm.edu.cn/PayPreService/showselect",
+                        "form_data": ["partnerid": "P1", "jsonData": "J1", "sign": "S1"]
+                    ]
+                ]
+            ]))
+        }
+        let okRes = try await client.book(session: session, account: account, plan: plan, seat: seat, prepared: prepared)
+        XCTAssertEqual(okRes.paymentHandoff?.paymentUrl, "https://pay.bucm.edu.cn/PayPreService/showselect")
+        XCTAssertEqual(okRes.paymentHandoff?.formData?.sign, "S1")
+        XCTAssertNil(okRes.paymentError)
+    }
+
+    func testBeijingPlannedOpeningIs20MinutesBeforeDeparture() throws {
+        let openDate = try XCTUnwrap(BeijingTime.plannedOpeningDate(date: "2026-12-01", depart: "20:40"))
+        let expected = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-01T20:20:00+08:00"))
+        XCTAssertEqual(openDate.timeIntervalSince1970, expected.timeIntervalSince1970, accuracy: 0.5)
+    }
+
+    // MARK: - 5. BookingStore State Machine, Account Isolation & Recovery
+
+    @MainActor
+    func testCreatePlanRejectsSameOfficialUserInDualModeAndDuplicateActivePlan() async throws {
+        let (store, _) = makeStore()
+        MockURLProtocol.handler = { request in
+            let service = self.queryParam(request, "service")
+            if service == "web.whimbrel.usns.user.info" {
+                return (200, self.jsonData(["code": 0, "body": ["user_no": "SAME-USER", "real_name": "张三", "phone": "13800000001"]]))
+            }
+            if service == "web.whimbrel.usns.reservation.vehicle.list_shift" {
+                return (200, self.jsonData(["code": 0, "body": ["list": [[
+                    "shift_id": "shift-1", "vehicle_enable_book": "1", "shift_booked_up": "0",
+                    "shift_expire": "0", "can_mend": "2", "exceed_book_time": "1", "shift_enable_book_today": "1"
+                ]]]]))
+            }
+            return (200, self.jsonData(["code": 0, "body": [:]]))
+        }
+
+        let accA = try await store.saveLogin(slot: .A, session: OfficialSession(sid: "sid-A-1234567890", cookie: "sid=sid-A-1234567890"))
+        let accB = try await store.saveLogin(slot: .B, session: OfficialSession(sid: "sid-B-1234567890", cookie: "sid=sid-B-1234567890"))
+        let futureRoute = sampleRoute(openAt: Date().addingTimeInterval(3600))
+
+        // Dual mode with same official userNo must fail
+        do {
+            try await store.createPlan(mode: .dual, seatMode: .auto, seatPreferences: [.random], accountAId: accA.id, accountBId: accB.id, route: futureRoute, manualSeatA: nil, manualSeatB: nil)
+            XCTFail("Expected duplicate userNo rejection in dual mode")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("同一个官方账号"))
+        }
+
+        // First single plan succeeds; second duplicate plan for same account+date+shift must fail
+        try await store.createPlan(mode: .single, seatMode: .auto, seatPreferences: [.random], accountAId: accA.id, accountBId: nil, route: futureRoute, manualSeatA: nil, manualSeatB: nil)
+        do {
+            try await store.createPlan(mode: .single, seatMode: .auto, seatPreferences: [.random], accountAId: accA.id, accountBId: nil, route: futureRoute, manualSeatA: nil, manualSeatB: nil)
+            XCTFail("Expected duplicate active plan rejection")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("请勿重复创建"))
+        }
+    }
+
+    @MainActor
+    func testSwappedAccountOnSlotRefusesOldPlanExecution() async throws {
+        let (store, _) = makeStore()
+        var currentUserNo = "USER-1"
+        var bookCalled = false
+
+        MockURLProtocol.handler = { request in
+            let service = self.queryParam(request, "service")
+            switch service {
+            case "web.whimbrel.usns.user.info":
+                return (200, self.jsonData(["code": 0, "body": ["user_no": currentUserNo, "real_name": currentUserNo, "phone": "138"]]))
+            case "web.whimbrel.usns.reservation.vehicle.list_shift":
+                return (200, self.jsonData(["code": 0, "body": ["list": [[
+                    "shift_id": "shift-1", "vehicle_enable_book": "1", "shift_booked_up": "0",
+                    "shift_expire": "0", "can_mend": "2", "exceed_book_time": "1", "shift_enable_book_today": "1"
+                ]]]]))
+            case "web.whimbrel.usns.reservation.vehicle.add":
+                bookCalled = true
+                return (200, self.jsonData(["code": 0, "body": ["order_id": "SHOULD-NOT-HAPPEN"]]))
+            default:
+                return (200, self.jsonData(["code": 0, "body": [:]]))
+            }
+        }
+
+        let accA = try await store.saveLogin(slot: .A, session: OfficialSession(sid: "sid-user1-123456", cookie: "sid=sid-user1-123456"))
+        let route = sampleRoute(openAt: Date().addingTimeInterval(3600))
+        try await store.createPlan(mode: .single, seatMode: .auto, seatPreferences: [.random], accountAId: accA.id, accountBId: nil, route: route, manualSeatA: nil, manualSeatB: nil)
+
+        // Swap account on slot A to USER-2 and make plan due
+        store.logout(slot: .A)
+        currentUserNo = "USER-2"
+        _ = try await store.saveLogin(slot: .A, session: OfficialSession(sid: "sid-user2-123456", cookie: "sid=sid-user2-123456"))
+
+        let oldPlan = store.plans[0]
+        store.plans[0] = BookingPlan(
+            id: oldPlan.id, mode: oldPlan.mode, seatMode: oldPlan.seatMode, seatPreferences: oldPlan.seatPreferences,
+            accountIds: oldPlan.accountIds, accountSlots: oldPlan.accountSlots, accountUserNos: oldPlan.accountUserNos,
+            manualSeats: oldPlan.manualSeats, routeId: oldPlan.routeId, routeLabel: oldPlan.routeLabel,
+            date: oldPlan.date, depart: oldPlan.depart, startSite: oldPlan.startSite, endSite: oldPlan.endSite,
+            roadSite: oldPlan.roadSite, vehicleId: oldPlan.vehicleId, shiftId: oldPlan.shiftId,
+            shiftDirection: oldPlan.shiftDirection, canMendCode: oldPlan.canMendCode,
+            startSiteId: oldPlan.startSiteId, endSiteId: oldPlan.endSiteId,
+            startSiteNum: oldPlan.startSiteNum, endSiteNum: oldPlan.endSiteNum,
+            officialOpenAt: Date().addingTimeInterval(-10), preflightAt: Date().addingTimeInterval(-15),
+            status: .scheduled, error: nil, createdAt: oldPlan.createdAt, updatedAt: Date()
+        )
+
+        await store.tick()
+        XCTAssertFalse(bookCalled)
+        XCTAssertEqual(store.plans[0].status, .failed)
+    }
+
+    @MainActor
+    func testEndToEndAutoSeatConflictFallbackBooksNextSeatAndSavesPayment() async throws {
+        let (store, _) = makeStore()
+        var submittedSeats: [String] = []
+
+        MockURLProtocol.handler = { request in
+            let service = self.queryParam(request, "service")
+            switch service {
+            case "web.whimbrel.usns.user.info":
+                return (200, self.jsonData(["code": 0, "body": ["user_no": "U100", "real_name": "测试用户", "phone": "13800000001"]]))
+            case "web.whimbrel.usns.fare.detail":
+                return (200, self.jsonData(["code": 0, "body": ["fare": 500]]))
+            case "web.whimbrel.usns.reservation.vehicle.list_shift":
+                return (200, self.jsonData(["code": 0, "body": ["list": [[
+                    "shift_id": "shift-1", "vehicle_enable_book": "1", "shift_booked_up": "0",
+                    "shift_expire": "0", "can_mend": "1", "exceed_book_time": "0", "shift_enable_book_today": "1"
+                ]]]]))
+            case "web.whimbrel.usns.reservation.vehicle.seat":
+                return (200, self.jsonData(["code": 0, "body": ["story_count": 1, "row_list": [[
+                    "story_seq": 1, "row_seq": 6,
+                    "left": ["seat_list": [
+                        ["seat_seq": 21, "seat_desc": "21座", "bookable": "1"],
+                        ["seat_seq": 22, "seat_desc": "22座", "bookable": "1"]
+                    ]]
+                ]]]]))
+            case "web.whimbrel.usns.reservation.vehicle.add":
+                let seq = self.queryParam(request, "seat_seq") ?? ""
+                submittedSeats.append(seq)
+                if seq == "21" {
+                    return (200, self.jsonData(["code": 1, "message": "该座位已被占用"]))
+                }
+                return (200, self.jsonData(["code": 0, "body": [
+                    "order_id": "ORD-22",
+                    "prepay": [
+                        "trade_url": "https://pay.bucm.edu.cn/PayPreService/showselect",
+                        "form_data": ["partnerid": "P", "jsonData": "J", "sign": "S"]
+                    ]
+                ]]))
+            default:
+                return (200, self.jsonData(["code": 0, "body": [:]]))
+            }
+        }
+
+        let accA = try await store.saveLogin(slot: .A, session: OfficialSession(sid: "sid-u100-123456", cookie: "sid=sid-u100-123456"))
+        let openRoute = sampleRoute(openAt: Date().addingTimeInterval(-10))
+        try await store.createPlan(mode: .single, seatMode: .auto, seatPreferences: [.window, .random], accountAId: accA.id, accountBId: nil, route: openRoute, manualSeatA: nil, manualSeatB: nil)
+
+        XCTAssertEqual(submittedSeats, ["21", "22"])
+        XCTAssertEqual(store.plans.first?.status, .completed)
+        XCTAssertEqual(store.tasks.first?.status, .paymentPending)
+        let order = try XCTUnwrap(store.tasks.first?.orders.first)
+        XCTAssertEqual(order.seat.seq, 22)
+        XCTAssertEqual(order.orderId, "ORD-22")
+        XCTAssertTrue(order.hasPayment)
+        XCTAssertEqual(store.paymentHandoff(for: order.id)?.formData?.sign, "S")
+    }
+
+    @MainActor
+    func testCrashRecoveryPreservesExistingUnknownAndSeparatesPreparingVsSubmitting() {
+        let (store, _) = makeStore()
+        let now = Date()
+        let seat = SeatInfo(seq: 21, label: "21", officialSeatDesc: "21", available: true, row: 6, storySeq: 1, side: "left", isWindow: true, isAisle: false, nearDoor: false, nearEmergencyExit: false, selectionPreference: .largeSpace)
+        let plan = BookingPlan(
+            id: "plan-rec", mode: .dual, seatMode: .auto, seatPreferences: [.random],
+            accountIds: ["official-A", "official-B"], accountSlots: [.A, .B], accountUserNos: ["U1", "U2"],
+            manualSeats: [], routeId: "r1", routeLabel: "R", date: "2026-12-01", depart: "20:40",
+            startSite: "A", endSite: "B", roadSite: "B", vehicleId: "v1", shiftId: "s1", shiftDirection: 1,
+            canMendCode: "2", startSiteId: "1", endSiteId: "2", startSiteNum: 1, endSiteNum: 2,
+            officialOpenAt: now, preflightAt: now, status: .running, error: nil, createdAt: now, updatedAt: now
+        )
+        let task = BookingTask(
+            id: "task-rec", planId: "plan-rec", routeLabel: "R", date: "2026-12-01", depart: "20:40",
+            mode: .dual, status: .running,
+            orders: [
+                OrderRecord(id: "o1", accountId: "official-A", slot: .A, seat: seat, selectionReason: "A", status: .unknown, orderId: nil, fareFen: 500, hasPayment: false, paymentError: nil, error: "超时", submittedAt: now, createdAt: now, updatedAt: now),
+                OrderRecord(id: "o2", accountId: "official-B", slot: .B, seat: seat, selectionReason: "B", status: .preparing, orderId: nil, fareFen: 500, hasPayment: false, paymentError: nil, error: nil, submittedAt: nil, createdAt: now, updatedAt: now)
+            ],
+            error: nil, preflightStartedAt: now, officialOpenObservedAt: now, seatRequestStartedAt: now, createdAt: now, updatedAt: now
+        )
+        store.plans = [plan]
+        store.tasks = [task]
+
+        store.recoverInterruptedTasks()
+
+        XCTAssertEqual(store.tasks[0].orders[0].status, .unknown)
+        XCTAssertEqual(store.tasks[0].orders[1].status, .failed)
+        XCTAssertEqual(store.tasks[0].status, .resultUnknown)
+        XCTAssertEqual(store.plans[0].status, .failed)
+    }
+
+    @MainActor
+    func testUnknownTaskBlocksDuplicatePlanUntilAcknowledged() async throws {
+        let (store, _) = makeStore()
+        MockURLProtocol.handler = { request in
+            let service = self.queryParam(request, "service")
+            if service == "web.whimbrel.usns.user.info" {
+                return (200, self.jsonData(["code": 0, "body": ["user_no": "U1", "real_name": "A", "phone": "138"]]))
+            }
+            if service == "web.whimbrel.usns.reservation.vehicle.list_shift" {
+                return (200, self.jsonData(["code": 0, "body": ["list": [[
+                    "shift_id": "shift-1", "vehicle_enable_book": "1", "shift_booked_up": "0",
+                    "shift_expire": "0", "can_mend": "2", "exceed_book_time": "1", "shift_enable_book_today": "1"
+                ]]]]))
+            }
+            return (200, self.jsonData(["code": 0, "body": [:]]))
+        }
+        let accA = try await store.saveLogin(slot: .A, session: OfficialSession(sid: "sid-u1-12345678", cookie: "sid=sid-u1-12345678"))
+        let now = Date()
+        let seat = SeatInfo(seq: 1, label: "1", officialSeatDesc: "1", available: true, row: 1, storySeq: 1, side: "left", isWindow: false, isAisle: true, nearDoor: false, nearEmergencyExit: false, selectionPreference: nil)
+        store.plans = [BookingPlan(
+            id: "plan-u", mode: .single, seatMode: .auto, seatPreferences: [.random],
+            accountIds: [accA.id], accountSlots: [.A], accountUserNos: [accA.userNo],
+            manualSeats: [], routeId: "shift-1", routeLabel: "R", date: "2026-12-01", depart: "20:40",
+            startSite: "良乡", endSite: "和平街", roadSite: "和平街", vehicleId: "veh-1", shiftId: "shift-1", shiftDirection: 1,
+            canMendCode: "2", startSiteId: "s1", endSiteId: "s2", startSiteNum: 1, endSiteNum: 2,
+            officialOpenAt: now, preflightAt: now, status: .failed, error: "超时", createdAt: now, updatedAt: now
+        )]
+        store.tasks = [BookingTask(
+            id: "task-u", planId: "plan-u", routeLabel: "R", date: "2026-12-01", depart: "20:40",
+            mode: .single, status: .resultUnknown,
+            orders: [OrderRecord(id: "o-u", accountId: accA.id, slot: .A, seat: seat, selectionReason: "A", status: .unknown, orderId: nil, fareFen: 500, hasPayment: false, paymentError: nil, error: "超时", submittedAt: now, createdAt: now, updatedAt: now)],
+            error: "超时", preflightStartedAt: now, officialOpenObservedAt: now, seatRequestStartedAt: now, createdAt: now, updatedAt: now
+        )]
+
+        let route = sampleRoute(openAt: Date().addingTimeInterval(3600))
+        do {
+            try await store.createPlan(mode: .single, seatMode: .auto, seatPreferences: [.random], accountAId: accA.id, accountBId: nil, route: route, manualSeatA: nil, manualSeatB: nil)
+            XCTFail("Expected unknown-task lock to block duplicate plan")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("结果未知"))
+        }
+
+        store.acknowledgeUnknownTask("task-u")
+        XCTAssertEqual(store.tasks[0].status, .failed)
+        try await store.createPlan(mode: .single, seatMode: .auto, seatPreferences: [.random], accountAId: accA.id, accountBId: nil, route: route, manualSeatA: nil, manualSeatB: nil)
+        XCTAssertEqual(store.plans.first?.status, .scheduled)
+    }
+}

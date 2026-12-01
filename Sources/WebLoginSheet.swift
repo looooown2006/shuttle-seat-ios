@@ -9,6 +9,7 @@ struct WebLoginSheet: View {
     @State private var useManual = false
     @State private var manualCookie = ""
     @State private var manualError: String?
+    @State private var reloadSeq = 0
 
     var body: some View {
         NavigationStack {
@@ -18,7 +19,9 @@ struct WebLoginSheet: View {
                     Text("手动粘贴 Cookie/sid").tag(true)
                 }
                 .pickerStyle(.segmented)
-                .padding()
+                .padding(.horizontal)
+                .padding(.top, 10)
+                .padding(.bottom, 8)
 
                 if useManual {
                     Form {
@@ -43,7 +46,12 @@ struct WebLoginSheet: View {
                         }
                     }
                 } else {
-                    IsolatedOfficialLoginWebView { session in
+                    Text("已启用桌面扫码模式：请截屏后用微信/企业微信「扫一扫 → 相册」识别，或用另一台设备扫码；授权后自动保存返回。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal)
+                        .padding(.bottom, 8)
+                    IsolatedOfficialLoginWebView(reloadSeq: reloadSeq) { session in
                         onSessionCaptured(session)
                         dismiss()
                     }
@@ -55,12 +63,20 @@ struct WebLoginSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
                 }
+                if !useManual {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button("刷新") { reloadSeq += 1 }
+                    }
+                }
             }
         }
     }
 }
 
 private struct IsolatedOfficialLoginWebView: UIViewRepresentable {
+    private static let desktopUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    let reloadSeq: Int
     let onCaptured: (OfficialSession) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -71,23 +87,34 @@ private struct IsolatedOfficialLoginWebView: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         // Non-persistent data store guarantees strict cookie isolation between Account A and Account B.
         config.websiteDataStore = .nonPersistent()
+        // Force desktop content mode + desktop Chrome UA so official /wx/ shows QR login instead of "请在微信客户端打开".
+        config.defaultWebpagePreferences.preferredContentMode = .desktop
         let webView = WKWebView(frame: .zero, configuration: config)
+        webView.customUserAgent = Self.desktopUserAgent
         webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
+        context.coordinator.lastReloadSeq = reloadSeq
         context.coordinator.startPolling(webView: webView)
         webView.load(URLRequest(url: OfficialClient.loginURL))
         return webView
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        if context.coordinator.lastReloadSeq != reloadSeq {
+            context.coordinator.lastReloadSeq = reloadSeq
+            uiView.load(URLRequest(url: OfficialClient.loginURL))
+        }
+    }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
         coordinator.stopPolling()
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         private let onCaptured: (OfficialSession) -> Void
         private var timer: Timer?
         private var captured = false
+        var lastReloadSeq = 0
 
         init(onCaptured: @escaping (OfficialSession) -> Void) {
             self.onCaptured = onCaptured
@@ -95,10 +122,12 @@ private struct IsolatedOfficialLoginWebView: UIViewRepresentable {
 
         func startPolling(webView: WKWebView) {
             stopPolling()
-            timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self, weak webView] _ in
+            let t = Timer(timeInterval: 1.0, repeats: true) { [weak self, weak webView] _ in
                 guard let self, let webView, !self.captured else { return }
                 self.checkCookies(in: webView)
             }
+            RunLoop.main.add(t, forMode: .common)
+            timer = t
         }
 
         func stopPolling() {
@@ -110,11 +139,20 @@ private struct IsolatedOfficialLoginWebView: UIViewRepresentable {
             checkCookies(in: webView)
         }
 
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if navigationAction.targetFrame == nil {
+                webView.load(navigationAction.request)
+            }
+            return nil
+        }
+
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             if let url = navigationAction.request.url,
                let scheme = url.scheme?.lowercased(),
                !["http", "https", "about"].contains(scheme) {
-                UIApplication.shared.open(url)
+                if ["weixin", "weixinulapi", "wxwork", "wxworkrdm"].contains(scheme) {
+                    UIApplication.shared.open(url)
+                }
                 decisionHandler(.cancel)
                 return
             }
@@ -130,10 +168,26 @@ private struct IsolatedOfficialLoginWebView: UIViewRepresentable {
                 var map: [String: String] = [:]
                 for cookie in official { map[cookie.name] = cookie.value }
                 guard let sid = OfficialClient.extractSid(from: map), OfficialClient.isValidSid(sid) else { return }
-                var pairs = official.filter { $0.name != "sid" }.map { "\($0.name)=\($0.value)" }
-                guard pairs.allSatisfy({ !$0.contains(";") && !$0.contains("\r") && !$0.contains("\n") }) else { return }
-                pairs.append("sid=\(sid)")
-                let session = OfficialSession(sid: sid, cookie: pairs.joined(separator: "; "))
+                var pairs: [String] = ["sid=\(sid)"]
+                var totalLen = pairs[0].count
+                if let userInfo = map["user_info"], OfficialClient.isValidCookieValue(userInfo) {
+                    let entry = "user_info=\(userInfo)"
+                    if totalLen + 2 + entry.count <= 8192 {
+                        pairs.append(entry)
+                        totalLen += 2 + entry.count
+                    }
+                }
+                for (name, value) in map.sorted(by: { $0.key < $1.key }) {
+                    if name == "sid" || name == "user_info" { continue }
+                    guard OfficialClient.isValidCookieName(name), OfficialClient.isValidCookieValue(value) else { continue }
+                    let entry = "\(name)=\(value)"
+                    if totalLen + 2 + entry.count > 8192 { break }
+                    pairs.append(entry)
+                    totalLen += 2 + entry.count
+                }
+                let cookieHeader = pairs.joined(separator: "; ")
+                guard OfficialClient.isValidCookieHeader(cookieHeader) else { return }
+                let session = OfficialSession(sid: sid, cookie: cookieHeader)
                 self.captured = true
                 self.stopPolling()
                 DispatchQueue.main.async {

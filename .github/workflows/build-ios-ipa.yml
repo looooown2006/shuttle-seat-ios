@@ -18,6 +18,29 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
 
+      - name: Run Unit Test Gate (iOS Simulator)
+        run: |
+          SIM_ID=$(xcrun simctl list devices available iPhone -j | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)['devices']
+          for runtime in sorted(data.keys(), reverse=True):
+              if 'iOS' not in runtime: continue
+              for d in data[runtime]:
+                  if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
+                      print(d['udid'])
+                      sys.exit(0)
+          sys.exit(1)
+          ")
+          echo "Using iOS Simulator UDID: $SIM_ID"
+          xcodebuild \
+            -project ShuttleSeat.xcodeproj \
+            -scheme ShuttleSeat \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -derivedDataPath build/test \
+            CODE_SIGNING_ALLOWED=NO \
+            test
+
       - name: Build unsigned iOS app
         run: |
           xcodebuild \

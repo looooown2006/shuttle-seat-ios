@@ -66,14 +66,25 @@ private struct WorkbenchView: View {
     @State private var manualSeatB: SeatInfo?
     @State private var editablePreferences: [SeatPreference] = [.window, .aisle, .door, .emergencyExit, .random]
 
-    @State private var isLoading = false
+    @State private var activeLoadingCount = 0
+    @State private var lastLoadedDate = ""
     @State private var lastLoadedStartSite = ""
     @State private var lastLoadedDepartTime = ""
     @State private var lastLoadedRoadSite = ""
     @State private var routeRequestSeq = 0
+    @State private var seatRequestSeq = 0
+
+    private var isLoading: Bool { activeLoadingCount > 0 }
 
     private var dateString: String {
         BeijingTime.todayString(now: date)
+    }
+
+    private var matchesLoadedFilters: Bool {
+        dateString == lastLoadedDate
+            && selectedStartSite == lastLoadedStartSite
+            && selectedDepartTime == lastLoadedDepartTime
+            && selectedRoadSite == lastLoadedRoadSite
     }
 
     private var selectedRoute: RouteShift? {
@@ -145,11 +156,29 @@ private struct WorkbenchView: View {
 
                     DatePicker("乘车日期", selection: $date, displayedComponents: .date)
                         .environment(\.timeZone, BeijingTime.timeZone)
+                        .onChange(of: date) { _ in
+                            seatRequestSeq += 1
+                            lastLoadedRoadSite = ""
+                            selectedRoadSite = ""
+                            routes = []
+                            selectedRouteId = ""
+                            seats = []
+                            manualSeatA = nil
+                            manualSeatB = nil
+                            if !selectedAccountAId.isEmpty {
+                                Task { await refreshRoutes() }
+                            }
+                        }
 
                     if !store.accounts.isEmpty {
                         Picker("操作账号 A", selection: $selectedAccountAId) {
                             ForEach(store.accounts) { acc in
                                 Text("账号 \(acc.slot.rawValue) · \(acc.displayName)").tag(acc.id)
+                            }
+                        }
+                        .onChange(of: selectedAccountAId) { newValue in
+                            if selectedAccountBId == newValue {
+                                selectedAccountBId = store.accounts.first(where: { $0.id != newValue })?.id ?? ""
                             }
                         }
                         if bookingMode == .dual {
@@ -178,7 +207,10 @@ private struct WorkbenchView: View {
                             ForEach(startSites, id: \.self) { Text($0).tag($0) }
                         }
                         .onChange(of: selectedStartSite) { newValue in
-                            guard newValue != lastLoadedStartSite else { return }
+                            guard newValue != lastLoadedStartSite else {
+                                if isLoading && matchesLoadedFilters { routeRequestSeq += 1 }
+                                return
+                            }
                             lastLoadedRoadSite = ""
                             selectedRoadSite = ""
                             Task { await refreshRoutes() }
@@ -190,7 +222,10 @@ private struct WorkbenchView: View {
                             ForEach(departureTimes, id: \.self) { Text($0).tag($0) }
                         }
                         .onChange(of: selectedDepartTime) { newValue in
-                            guard newValue != lastLoadedDepartTime else { return }
+                            guard newValue != lastLoadedDepartTime else {
+                                if isLoading && matchesLoadedFilters { routeRequestSeq += 1 }
+                                return
+                            }
                             lastLoadedRoadSite = ""
                             selectedRoadSite = ""
                             Task { await refreshRoutes() }
@@ -203,7 +238,10 @@ private struct WorkbenchView: View {
                             ForEach(roadSites, id: \.self) { Text($0).tag($0) }
                         }
                         .onChange(of: selectedRoadSite) { newValue in
-                            guard newValue != lastLoadedRoadSite else { return }
+                            guard newValue != lastLoadedRoadSite else {
+                                if isLoading && matchesLoadedFilters { routeRequestSeq += 1 }
+                                return
+                            }
                             Task { await refreshRoutes() }
                         }
                     }
@@ -213,6 +251,12 @@ private struct WorkbenchView: View {
                             ForEach(routes) { route in
                                 Text("\(route.label) · \(route.depart) · \(route.statusText)").tag(route.id)
                             }
+                        }
+                        .onChange(of: selectedRouteId) { _ in
+                            seatRequestSeq += 1
+                            seats = []
+                            manualSeatA = nil
+                            manualSeatB = nil
                         }
                     }
                 }
@@ -257,10 +301,13 @@ private struct WorkbenchView: View {
                                 seats: seats,
                                 seatA: manualSeatA,
                                 seatB: manualSeatB,
+                                activeTarget: bookingMode == .dual ? seatTargetSlot : .A,
                                 onTap: { seat in
                                     if bookingMode == .dual && seatTargetSlot == .B {
+                                        if manualSeatA?.seq == seat.seq { return }
                                         manualSeatB = manualSeatB?.seq == seat.seq ? nil : seat
                                     } else {
+                                        if bookingMode == .dual && manualSeatB?.seq == seat.seq { return }
                                         manualSeatA = manualSeatA?.seq == seat.seq ? nil : seat
                                     }
                                 }
@@ -279,10 +326,13 @@ private struct WorkbenchView: View {
                 }
 
                 Section("04 / 当前预约计划") {
-                    if store.plans.isEmpty {
+                    let activePlans = store.plans.filter { $0.status == .scheduled || $0.status == .running }
+                    let historyPlans = Array(store.plans.filter { $0.status != .scheduled && $0.status != .running }.prefix(10))
+                    let visiblePlans = activePlans + historyPlans
+                    if visiblePlans.isEmpty {
                         Text("暂无预约计划").foregroundStyle(.secondary)
                     } else {
-                        ForEach(store.plans.prefix(10)) { plan in
+                        ForEach(visiblePlans) { plan in
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack {
                                     Text(plan.routeLabel).font(.subheadline.bold())
@@ -336,8 +386,8 @@ private struct WorkbenchView: View {
         }
         routeRequestSeq += 1
         let currentSeq = routeRequestSeq
-        isLoading = true
-        defer { if currentSeq == routeRequestSeq { isLoading = false } }
+        activeLoadingCount += 1
+        defer { activeLoadingCount = max(0, activeLoadingCount - 1) }
         do {
             let res = try await store.client.fetchRoutes(
                 session: session,
@@ -347,6 +397,7 @@ private struct WorkbenchView: View {
                 roadSite: selectedRoadSite.isEmpty ? nil : selectedRoadSite
             )
             guard currentSeq == routeRequestSeq else { return }
+            lastLoadedDate = dateString
             lastLoadedStartSite = res.selectedStartSite
             lastLoadedDepartTime = res.selectedDepartureTime
             lastLoadedRoadSite = res.selectedRoadSite
@@ -371,10 +422,12 @@ private struct WorkbenchView: View {
 
     private func refreshSeats() async {
         guard let route = selectedRoute, let session = store.session(for: selectedAccountAId) else { return }
-        isLoading = true
-        defer { isLoading = false }
+        seatRequestSeq += 1
+        let currentSeq = seatRequestSeq
+        activeLoadingCount += 1
+        defer { activeLoadingCount = max(0, activeLoadingCount - 1) }
         do {
-            seats = try await store.client.fetchSeats(
+            let loaded = try await store.client.fetchSeats(
                 session: session,
                 vehicleId: route.vehicleId,
                 shiftId: route.shiftId,
@@ -383,18 +436,22 @@ private struct WorkbenchView: View {
                 startSiteId: route.startSiteId,
                 endSiteId: route.endSiteId
             )
+            guard currentSeq == seatRequestSeq else { return }
+            seats = loaded
             manualSeatA = nil
             manualSeatB = nil
             store.setNotice("已加载 \(seats.count) 个实时座位")
         } catch {
-            store.setNotice(error.localizedDescription, error: true)
+            if currentSeq == seatRequestSeq {
+                store.setNotice(error.localizedDescription, error: true)
+            }
         }
     }
 
     private func savePlan() async {
         guard let route = selectedRoute else { return }
-        isLoading = true
-        defer { isLoading = false }
+        activeLoadingCount += 1
+        defer { activeLoadingCount = max(0, activeLoadingCount - 1) }
         do {
             try await store.createPlan(
                 mode: bookingMode,
@@ -416,16 +473,36 @@ private struct SeatMapGrid: View {
     let seats: [SeatInfo]
     let seatA: SeatInfo?
     let seatB: SeatInfo?
+    let activeTarget: AccountSlot
     let onTap: (SeatInfo) -> Void
 
-    private var rows: [Int] {
-        Array(Set(seats.map(\.row))).sorted()
+    private struct StoryRowKey: Hashable, Comparable {
+        let story: Int
+        let row: Int
+        static func < (lhs: StoryRowKey, rhs: StoryRowKey) -> Bool {
+            lhs.story != rhs.story ? lhs.story < rhs.story : lhs.row < rhs.row
+        }
+    }
+
+    private var storiesCount: Int {
+        Set(seats.map(\.effectiveStory)).count
+    }
+
+    private var storyRows: [StoryRowKey] {
+        Array(Set(seats.map { StoryRowKey(story: $0.effectiveStory, row: $0.row) })).sorted()
     }
 
     var body: some View {
         VStack(spacing: 6) {
-            ForEach(rows, id: \.self) { row in
-                let rowSeats = seats.filter { $0.row == row }
+            ForEach(Array(storyRows.enumerated()), id: \.element) { index, key in
+                if storiesCount > 1 && (index == 0 || storyRows[index - 1].story != key.story) {
+                    Text("第 \(key.story) 层车厢")
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, index == 0 ? 0 : 6)
+                }
+                let rowSeats = seats.filter { $0.effectiveStory == key.story && $0.row == key.row }
                 let left = rowSeats.filter { $0.side == "left" }
                 let middle = rowSeats.filter { $0.side == "middle" }
                 let right = rowSeats.filter { $0.side == "right" }
@@ -447,6 +524,7 @@ private struct SeatMapGrid: View {
     private func seatButton(_ seat: SeatInfo) -> some View {
         let isA = seatA?.seq == seat.seq
         let isB = seatB?.seq == seat.seq
+        let heldByOther = (activeTarget == .A && isB) || (activeTarget == .B && isA)
         Button {
             onTap(seat)
         } label: {
@@ -460,7 +538,7 @@ private struct SeatMapGrid: View {
             .cornerRadius(6)
         }
         .buttonStyle(.plain)
-        .disabled(!seat.available)
+        .disabled(!seat.available || heldByOther)
         .opacity(seat.available ? 1 : 0.35)
     }
 }
@@ -472,11 +550,29 @@ private struct OrdersView: View {
     var body: some View {
         NavigationStack {
             List {
+                if !store.statusMessage.isEmpty {
+                    Section {
+                        Text(store.statusMessage)
+                            .font(.footnote)
+                            .foregroundStyle(store.isError ? .red : .green)
+                    }
+                }
                 if store.tasks.isEmpty {
                     Text("暂无预约执行记录").foregroundStyle(.secondary)
                 } else {
                     ForEach(store.tasks) { task in
                         Section("\(task.routeLabel) · \(task.date) \(task.depart) · \(task.status.label)") {
+                            if let taskError = task.error, !taskError.isEmpty {
+                                Text("任务提示：\(taskError)")
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                            }
+                            if task.status == .resultUnknown {
+                                Button("已核对官方无订单，解除重约锁定") {
+                                    store.acknowledgeUnknownTask(task.id)
+                                }
+                                .font(.caption)
+                            }
                             ForEach(task.orders) { order in
                                 VStack(alignment: .leading, spacing: 6) {
                                     HStack {
@@ -497,6 +593,8 @@ private struct OrdersView: View {
                                         Button("打开官方支付（手动确认）") {
                                             if let handoff = store.paymentHandoff(for: order.id) {
                                                 paymentSheetItem = PaymentSheetPayload(id: order.id, order: order, handoff: handoff)
+                                            } else {
+                                                store.setNotice("未找到该订单的本地支付信息，请前往官方账号完成支付", error: true)
                                             }
                                         }
                                         .buttonStyle(.borderedProminent)

@@ -24,6 +24,8 @@
 	<array>
 		<string>weixin</string>
 		<string>weixinULAPI</string>
+		<string>wxwork</string>
+		<string>wxworkrdm</string>
 		<string>alipay</string>
 		<string>alipays</string>
 	</array>
