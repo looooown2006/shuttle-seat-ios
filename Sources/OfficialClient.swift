@@ -90,7 +90,8 @@ final class OfficialClient {
         guard trimmed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value <= 0x7E }) else {
             throw GatewayError("Cookie 或 sid 包含非法控制字符或非 ASCII 字符")
         }
-        if !trimmed.contains("=") {
+        let isBareSid = !trimmed.contains(";") && (trimmed.firstIndex(of: "=").map { trimmed[$0...].allSatisfy { $0 == "=" } } ?? true)
+        if isBareSid {
             guard isValidSid(trimmed) else { throw GatewayError("sid 格式无效，请重新复制") }
             return OfficialSession(sid: trimmed, cookie: "sid=\(trimmed)")
         }
