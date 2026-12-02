@@ -242,6 +242,64 @@ final class OfficialClient {
         return body
     }
 
+    func createRemoteHandoffURL(relayBaseURL: String, secret: String, handoff: PaymentHandoffData) async throws -> URL {
+        guard Self.isTrustedPaymentURL(handoff.paymentUrl) else {
+            throw GatewayError("支付链接未通过域名校验")
+        }
+        let trimmedBase = relayBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let baseURL = URL(string: trimmedBase),
+              baseURL.scheme?.lowercased() == "https",
+              let baseHost = baseURL.host, !baseHost.isEmpty,
+              baseURL.user == nil, baseURL.password == nil else {
+            throw GatewayError("公网支付中转地址必须为有效的 HTTPS 地址")
+        }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = baseHost
+        components.port = baseURL.port
+        components.path = "/create"
+        guard let endpoint = components.url else {
+            throw GatewayError("公网支付中转地址无效")
+        }
+        let trimmedSecret = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSecret.isEmpty else {
+            throw GatewayError("请在「设置」填写公网支付中转访问密钥")
+        }
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 15
+        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(trimmedSecret)", forHTTPHeaderField: "Authorization")
+        request.httpBody = try JSONEncoder().encode(handoff)
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            throw GatewayError("连接支付中转服务失败：\(error.localizedDescription)")
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw GatewayError("支付中转服务响应无效")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            if http.statusCode == 401 { throw GatewayError("支付中转密钥错误（HTTP 401），请核对设置") }
+            throw GatewayError("支付中转服务返回 HTTP \(http.statusCode)")
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let urlString = stringValue(json["url"]),
+              let resultURL = URL(string: urlString),
+              resultURL.scheme?.lowercased() == "https",
+              resultURL.host?.lowercased() == baseHost.lowercased(),
+              (resultURL.port ?? 443) == (baseURL.port ?? 443),
+              resultURL.user == nil,
+              resultURL.password == nil,
+              resultURL.path.hasPrefix("/pay/") else {
+            throw GatewayError("支付中转服务返回的链接无效或域名不匹配")
+        }
+        return resultURL
+    }
+
     func fetchUserInfo(session auth: OfficialSession, slot: AccountSlot) async throws -> AccountRecord {
         let body = try await gateway(session: auth, service: "web.whimbrel.usns.user.info")
         guard let dict = body as? [String: Any] else { throw GatewayError("用户信息格式异常") }

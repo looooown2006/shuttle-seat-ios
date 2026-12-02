@@ -2,11 +2,16 @@ import SwiftUI
 import WebKit
 
 struct PaymentWebSheet: View {
+    @EnvironmentObject private var store: BookingStore
     let order: OrderRecord
     let handoff: PaymentHandoffData
     @Environment(\.dismiss) private var dismiss
     @State private var confirmed = false
     @State private var openAppError: String?
+    @State private var wechatLinkText: String?
+    @State private var wechatLinkIsPublic = false
+    @State private var handoffError: String?
+    @State private var isIssuingLink = false
 
     private var isTrustedPaymentTarget: Bool {
         OfficialClient.isTrustedPaymentURL(handoff.paymentUrl)
@@ -30,28 +35,68 @@ struct PaymentWebSheet: View {
                     }
                     .padding()
                 } else if !confirmed {
-                    VStack(spacing: 18) {
+                    VStack(spacing: 16) {
                         Image(systemName: "creditcard.fill")
                             .font(.system(size: 44))
                             .foregroundStyle(.green)
-                        Text("手动支付确认")
+                        Text("微信支付交接")
                             .font(.title2.bold())
                         Text("订单号：\(order.orderId ?? order.id)\n座位：\(order.seat.label) · 金额：\(order.formattedFare)")
                             .multilineTextAlignment(.center)
                             .foregroundStyle(.secondary)
-                        Text("点击下方按钮后将向官方支付网关提交表单，并由你本人手动完成微信/支付宝付款。")
+                        Text("学校收银台仅支持在真微信内调起微信支付。点击下方按钮复制一次性链接，粘贴到微信「文件传输助手」点开即可付款。")
                             .font(.footnote)
                             .multilineTextAlignment(.center)
                             .foregroundStyle(.secondary)
                             .padding(.horizontal)
+
                         Button {
-                            confirmed = true
+                            Task { await copyAndOpenWeChat(openWeChat: true) }
                         } label: {
-                            Text("继续前往官方支付页")
+                            Text(isIssuingLink ? "正在生成链接…" : "复制微信支付链接并打开微信")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
+                        .tint(.green)
+                        .disabled(isIssuingLink)
                         .padding(.horizontal)
+
+                        Button {
+                            Task { await copyAndOpenWeChat(openWeChat: false) }
+                        } label: {
+                            Text("仅复制链接（发给第二个人或文件传输助手）")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isIssuingLink)
+                        .padding(.horizontal)
+
+                        if let wechatLinkText {
+                            VStack(spacing: 6) {
+                                Text(wechatLinkIsPublic
+                                     ? "已复制公网链接（10 分钟一次性有效，可发给自己或第二个人微信直接打开）："
+                                     : "已复制本机链接（仅限本台 iPhone 微信打开；发给别人请先在「设置」配置公网中转）：")
+                                    .font(.caption)
+                                    .foregroundStyle(wechatLinkIsPublic ? .green : .orange)
+                                Text(wechatLinkText)
+                                    .font(.caption2.monospaced())
+                                    .textSelection(.enabled)
+                                    .lineLimit(2)
+                            }
+                            .padding(.horizontal)
+                        }
+                        if let handoffError {
+                            Text(handoffError)
+                                .font(.footnote)
+                                .foregroundStyle(.red)
+                                .padding(.horizontal)
+                        }
+
+                        Button("仍在 App 内打开官方支付页（可能报 H5 异常）") {
+                            confirmed = true
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
                     .padding()
                 } else {
@@ -77,6 +122,30 @@ struct PaymentWebSheet: View {
                     Button("关闭") { dismiss() }
                 }
             }
+        }
+    }
+
+    private func copyAndOpenWeChat(openWeChat: Bool) async {
+        guard !isIssuingLink else { return }
+        isIssuingLink = true
+        defer { isIssuingLink = false }
+        handoffError = nil
+        do {
+            let result = try await store.issueWeChatHandoffURL(for: handoff)
+            UIPasteboard.general.string = result.url.absoluteString
+            wechatLinkText = result.url.absoluteString
+            wechatLinkIsPublic = result.isPublic
+            if openWeChat, let wxURL = URL(string: "weixin://") {
+                UIApplication.shared.open(wxURL) { success in
+                    if !success {
+                        DispatchQueue.main.async {
+                            handoffError = "链接已复制，请手动切到微信粘贴到「文件传输助手」或对方聊天框打开。"
+                        }
+                    }
+                }
+            }
+        } catch {
+            handoffError = error.localizedDescription
         }
     }
 }

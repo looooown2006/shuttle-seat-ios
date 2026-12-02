@@ -17,8 +17,25 @@ final class BookingStore: ObservableObject {
         }
     }
     @Published var isBackgroundKeepAliveRunning: Bool = false
+    @Published var paymentRelayURL: String {
+        didSet {
+            UserDefaults.standard.set(paymentRelayURL.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Self.relayURLPrefKey)
+        }
+    }
+    @Published var paymentRelaySecret: String {
+        didSet {
+            let trimmed = paymentRelaySecret.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                keychain.delete(key: Self.relaySecretKey)
+            } else {
+                try? keychain.save(trimmed, key: Self.relaySecretKey)
+            }
+        }
+    }
 
     private static let bgKeepAlivePrefKey = "shuttle_seat_bg_keep_alive_enabled"
+    private static let relayURLPrefKey = "shuttle_seat_payment_relay_url"
+    private static let relaySecretKey = "relay:secret"
 
     let client: OfficialClient
     private let keychain: VaultStorage
@@ -26,6 +43,8 @@ final class BookingStore: ObservableObject {
     private let enableNotifications: Bool
     private let enableBackgroundAudio: Bool
     private let keepAlive = BackgroundKeepAlive()
+    private let handoffServer = LocalPaymentHandoffServer()
+    private var handoffKeepAliveUntil: Date?
     private var schedulerTimer: Timer?
     private var tickRunning = false
     private var runningPlanIds = Set<String>()
@@ -56,6 +75,8 @@ final class BookingStore: ObservableObject {
         } else {
             self.backgroundKeepAliveEnabled = UserDefaults.standard.bool(forKey: Self.bgKeepAlivePrefKey)
         }
+        self.paymentRelayURL = UserDefaults.standard.string(forKey: Self.relayURLPrefKey) ?? ""
+        self.paymentRelaySecret = vault.load(String.self, key: Self.relaySecretKey) ?? ""
         loadState()
         recoverInterruptedTasks()
         if enableNotifications {
@@ -68,6 +89,7 @@ final class BookingStore: ObservableObject {
 
     deinit {
         schedulerTimer?.invalidate()
+        handoffServer.stop()
     }
 
     func account(for slot: AccountSlot) -> AccountRecord? {
@@ -210,7 +232,11 @@ final class BookingStore: ObservableObject {
         saveState()
         updateIdleTimer()
         scheduleOpeningReminder(for: plan)
-        setNotice("预约计划已保存；请于 \(BeijingTime.formatDateTime(plan.officialOpenAt)) 前保持 App 在前台亮屏")
+        if isBackgroundKeepAliveRunning {
+            setNotice("预约计划已保存（开放时间 \(BeijingTime.formatDateTime(plan.officialOpenAt))）；后台熄屏保活已开启，勿手动划掉 App 即可自动预约")
+        } else {
+            setNotice("预约计划已保存；请于 \(BeijingTime.formatDateTime(plan.officialOpenAt)) 前保持 App 在前台亮屏")
+        }
         await tick()
     }
 
@@ -275,11 +301,24 @@ final class BookingStore: ObservableObject {
         updateIdleTimer()
     }
 
+    func issueWeChatHandoffURL(for handoff: PaymentHandoffData) async throws -> (url: URL, isPublic: Bool) {
+        let relay = paymentRelayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !relay.isEmpty {
+            let url = try await client.createRemoteHandoffURL(relayBaseURL: relay, secret: paymentRelaySecret, handoff: handoff)
+            return (url, true)
+        }
+        let url = try await handoffServer.issueURL(for: handoff)
+        handoffKeepAliveUntil = Date().addingTimeInterval(3 * 60)
+        updateIdleTimer()
+        return (url, false)
+    }
+
     func updateIdleTimer() {
-        let hasActive = plans.contains { $0.status == .scheduled || $0.status == .running }
-        UIApplication.shared.isIdleTimerDisabled = hasActive
-        isKeepingAwake = hasActive
-        if enableBackgroundAudio && backgroundKeepAliveEnabled && hasActive {
+        let hasActivePlan = plans.contains { $0.status == .scheduled || $0.status == .running }
+        let hasActiveHandoff = handoffKeepAliveUntil.map { $0 > Date() } ?? false
+        UIApplication.shared.isIdleTimerDisabled = hasActivePlan
+        isKeepingAwake = hasActivePlan
+        if enableBackgroundAudio && ((backgroundKeepAliveEnabled && hasActivePlan) || hasActiveHandoff) {
             keepAlive.start()
         } else {
             keepAlive.stop()
@@ -293,6 +332,10 @@ final class BookingStore: ObservableObject {
     }
 
     func tick() async {
+        if let until = handoffKeepAliveUntil, until <= Date() {
+            handoffKeepAliveUntil = nil
+            updateIdleTimer()
+        }
         guard !tickRunning else { return }
         tickRunning = true
         defer { tickRunning = false }
@@ -601,7 +644,7 @@ final class BookingStore: ObservableObject {
 
             if successCount > 0 {
                 let seatsDesc = task.orders.filter { $0.status == .success }.map { "\($0.slot.rawValue):\($0.seat.label)" }.joined(separator: " / ")
-                setNotice("预约成功（\(seatsDesc)），请前往“订单与支付”手动付款")
+                setNotice("预约成功（\(seatsDesc)），请前往“计划与订单”手动付款")
                 sendLocalNotification(title: "班车预约成功！", body: "\(plan.routeLabel)（\(seatsDesc)），请立即打开 App 完成支付。")
             } else {
                 setNotice("预约失败：\(lastError?.localizedDescription ?? "未知错误")", error: true)
@@ -723,7 +766,9 @@ final class BookingStore: ObservableObject {
         guard remindAt > Date() else { return }
         let content = UNMutableNotificationContent()
         content.title = "班车即将开放预约"
-        content.body = "\(plan.routeLabel) 将于 \(BeijingTime.formatDateTime(plan.officialOpenAt)) 开放，请立即打开 App 保持亮屏等待。"
+        content.body = isBackgroundKeepAliveRunning
+            ? "\(plan.routeLabel) 将于 \(BeijingTime.formatDateTime(plan.officialOpenAt)) 开放，后台保活运行中，即将自动预约（请勿划掉 App）。"
+            : "\(plan.routeLabel) 将于 \(BeijingTime.formatDateTime(plan.officialOpenAt)) 开放，请立即打开 App 保持亮屏等待。"
         content.sound = .default
         let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: remindAt)
         let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)

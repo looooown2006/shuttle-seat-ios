@@ -553,4 +553,87 @@ final class ShuttleSeatTests: XCTestCase {
         try await store.createPlan(mode: .single, seatMode: .auto, seatPreferences: [.random], accountAId: accA.id, accountBId: nil, route: route, manualSeatA: nil, manualSeatB: nil)
         XCTAssertEqual(store.plans.first?.status, .scheduled)
     }
+
+    func testLocalPaymentHandoffServerServesOneTimePostAndBlocksOtherPaths() async throws {
+        let server = LocalPaymentHandoffServer()
+        defer { server.stop() }
+        let handoff = PaymentHandoffData(
+            paymentUrl: "https://pay.bucm.edu.cn/PayPreService/showselect",
+            formData: GatewayFormFields(partnerid: "P-9", jsonData: "J-9", sign: "S-9")
+        )
+        async let firstURL = server.issueURL(for: handoff)
+        async let secondURL = server.issueURL(for: handoff)
+        let (url, url2) = try await (firstURL, secondURL)
+        XCTAssertTrue(url.absoluteString.hasPrefix("http://127.0.0.1:"))
+        XCTAssertEqual(url.port, url2.port)
+        XCTAssertNotEqual(url.path, url2.path)
+
+        let (getData, getResp) = try await URLSession.shared.data(from: url)
+        XCTAssertEqual((getResp as? HTTPURLResponse)?.statusCode, 200)
+        let getHtml = String(data: getData, encoding: .utf8) ?? ""
+        XCTAssertTrue(getHtml.contains("继续到官方微信支付"))
+        XCTAssertFalse(getHtml.contains("J-9"))
+        XCTAssertFalse(getHtml.contains("pay.bucm.edu.cn"))
+
+        var postReq = URLRequest(url: url)
+        postReq.httpMethod = "POST"
+        let (postData, postResp) = try await URLSession.shared.data(for: postReq)
+        XCTAssertEqual((postResp as? HTTPURLResponse)?.statusCode, 200)
+        let postHtml = String(data: postData, encoding: .utf8) ?? ""
+        XCTAssertTrue(postHtml.contains("https://pay.bucm.edu.cn/PayPreService/showselect"))
+        XCTAssertTrue(postHtml.contains("J-9"))
+        XCTAssertTrue(postHtml.contains("S-9"))
+
+        let (_, replayResp) = try await URLSession.shared.data(from: url)
+        XCTAssertEqual((replayResp as? HTTPURLResponse)?.statusCode, 410)
+
+        let badUrl = URL(string: "http://127.0.0.1:\(url.port!)/other")!
+        let (_, badResp) = try await URLSession.shared.data(from: badUrl)
+        XCTAssertEqual((badResp as? HTTPURLResponse)?.statusCode, 404)
+    }
+
+    @MainActor
+    func testIssueWeChatHandoffURLUsesConfiguredPublicRelayAndRejectsOriginMismatch() async throws {
+        let (store, _) = makeStore()
+        defer {
+            store.paymentRelayURL = ""
+            store.paymentRelaySecret = ""
+        }
+        store.paymentRelayURL = "https://shuttle-pay.example.workers.dev/create?foo=1"
+        store.paymentRelaySecret = "top-secret-123"
+        let handoff = PaymentHandoffData(
+            paymentUrl: "https://pay.bucm.edu.cn/PayPreService/showselect",
+            formData: GatewayFormFields(partnerid: "P1", jsonData: "J1", sign: "S1")
+        )
+
+        MockURLProtocol.handler = { request in
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.url?.absoluteString, "https://shuttle-pay.example.workers.dev/create")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer top-secret-123")
+            return (200, self.jsonData(["ok": true, "url": "https://shuttle-pay.example.workers.dev/pay/AbCdEfGhIjKlMnOpQrStUv"]))
+        }
+        let result = try await store.issueWeChatHandoffURL(for: handoff)
+        XCTAssertTrue(result.isPublic)
+        XCTAssertEqual(result.url.absoluteString, "https://shuttle-pay.example.workers.dev/pay/AbCdEfGhIjKlMnOpQrStUv")
+
+        // Mismatched port returned by relay must be rejected
+        MockURLProtocol.handler = { _ in
+            (200, self.jsonData(["ok": true, "url": "https://shuttle-pay.example.workers.dev:8443/pay/AbCdEfGhIjKlMnOpQrStUv"]))
+        }
+        do {
+            _ = try await store.issueWeChatHandoffURL(for: handoff)
+            XCTFail("Expected origin/port mismatch rejection")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("不匹配"))
+        }
+
+        // Untrusted paymentUrl must be rejected before calling relay
+        let untrusted = PaymentHandoffData(paymentUrl: "https://evil.example/pay", formData: nil)
+        do {
+            _ = try await store.issueWeChatHandoffURL(for: untrusted)
+            XCTFail("Expected untrusted paymentUrl rejection")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("域名校验"))
+        }
+    }
 }
