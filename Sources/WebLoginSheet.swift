@@ -10,13 +10,17 @@ struct WebLoginSheet: View {
     @State private var manualCookie = ""
     @State private var manualError: String?
     @State private var reloadSeq = 0
+    @State private var isLoadingPage = true
+    @State private var loadProgress: Double = 0
+    @State private var loadError: String?
+    @FocusState private var isManualCookieFocused: Bool
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 Picker("登录方式", selection: $useManual) {
-                    Text("网页扫码/授权登录").tag(false)
-                    Text("手动粘贴 Cookie/sid").tag(true)
+                    Text("网页扫码").tag(false)
+                    Text("粘贴 Cookie").tag(true)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal)
@@ -24,37 +28,9 @@ struct WebLoginSheet: View {
                 .padding(.bottom, 8)
 
                 if useManual {
-                    Form {
-                        Section("粘贴官方 Cookie 或 sid") {
-                            TextEditor(text: $manualCookie)
-                                .frame(minHeight: 110)
-                                .font(.footnote.monospaced())
-                            if let manualError {
-                                Text(manualError)
-                                    .foregroundStyle(.red)
-                                    .font(.footnote)
-                            }
-                            Button("校验并保存账号 \(slot.rawValue)") {
-                                do {
-                                    let session = try OfficialClient.parseSessionInput(manualCookie)
-                                    onSessionCaptured(session)
-                                    dismiss()
-                                } catch {
-                                    manualError = error.localizedDescription
-                                }
-                            }
-                        }
-                    }
+                    manualLoginForm
                 } else {
-                    Text("已启用桌面扫码模式：请截屏后用微信/企业微信「扫一扫 → 相册」识别，或用另一台设备扫码；授权后自动保存返回。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal)
-                        .padding(.bottom, 8)
-                    IsolatedOfficialLoginWebView(reloadSeq: reloadSeq) { session in
-                        onSessionCaptured(session)
-                        dismiss()
-                    }
+                    webLoginContent
                 }
             }
             .navigationTitle("登录账号 \(slot.rawValue)")
@@ -65,10 +41,129 @@ struct WebLoginSheet: View {
                 }
                 if !useManual {
                     ToolbarItem(placement: .primaryAction) {
-                        Button("刷新") { reloadSeq += 1 }
+                        Button("刷新") {
+                            loadError = nil
+                            isLoadingPage = true
+                            loadProgress = 0
+                            reloadSeq += 1
+                        }
+                    }
+                }
+                if useManual {
+                    ToolbarItemGroup(placement: .keyboard) {
+                        Spacer()
+                        Button("完成") {
+                            isManualCookieFocused = false
+                        }
                     }
                 }
             }
+            .onChange(of: useManual) { manual in
+                if !manual {
+                    isManualCookieFocused = false
+                    loadError = nil
+                    isLoadingPage = true
+                    loadProgress = 0
+                }
+            }
+        }
+    }
+
+    private var webLoginContent: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                SlotAvatar(slot: slot)
+                Text("截屏后用微信或企业微信「扫一扫 → 相册」扫码登录")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal)
+            .padding(.bottom, 8)
+
+            if let loadError {
+                NoticeBanner(message: loadError, isError: true, actionTitle: "重试") {
+                    self.loadError = nil
+                    isLoadingPage = true
+                    loadProgress = 0
+                    reloadSeq += 1
+                }
+                .padding(.horizontal)
+                .padding(.bottom, 8)
+            }
+
+            if isLoadingPage {
+                ProgressView(value: min(max(loadProgress, 0.08), 1.0), total: 1.0)
+                    .progressViewStyle(.linear)
+                    .tint(AppTheme.accent)
+            }
+
+            IsolatedOfficialLoginWebView(
+                reloadSeq: reloadSeq,
+                onLoadingChanged: { loading in
+                    isLoadingPage = loading
+                },
+                onProgressChanged: { progress in
+                    loadProgress = progress
+                },
+                onLoadError: { message in
+                    loadError = message
+                },
+                onCaptured: { session in
+                    onSessionCaptured(session)
+                    dismiss()
+                }
+            )
+        }
+    }
+
+    private var manualLoginForm: some View {
+        Form {
+            Section {
+                TextEditor(text: $manualCookie)
+                    .frame(minHeight: 120)
+                    .font(.footnote.monospaced())
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .focused($isManualCookieFocused)
+                    .onChange(of: manualCookie) { _ in
+                        if manualError != nil {
+                            manualError = nil
+                        }
+                    }
+
+                if let manualError {
+                    NoticeBanner(message: manualError, isError: true)
+                        .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                }
+
+                Button {
+                    submitManualCookie()
+                } label: {
+                    PrimaryActionButtonLabel(title: "校验并保存账号 \(slot.rawValue)", icon: "checkmark.circle.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AppTheme.accent)
+                .disabled(manualCookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            } header: {
+                Text("粘贴 Cookie 或 sid")
+            } footer: {
+                Text("支持直接粘贴完整 Cookie 或 sid 值，保存后立即校验。")
+            }
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    private func submitManualCookie() {
+        isManualCookieFocused = false
+        do {
+            let session = try OfficialClient.parseSessionInput(manualCookie)
+            manualError = nil
+            onSessionCaptured(session)
+            dismiss()
+        } catch {
+            manualError = error.localizedDescription
         }
     }
 }
@@ -77,10 +172,18 @@ private struct IsolatedOfficialLoginWebView: UIViewRepresentable {
     private static let desktopUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     let reloadSeq: Int
+    let onLoadingChanged: (Bool) -> Void
+    let onProgressChanged: (Double) -> Void
+    let onLoadError: (String?) -> Void
     let onCaptured: (OfficialSession) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onCaptured: onCaptured)
+        Coordinator(
+            onLoadingChanged: onLoadingChanged,
+            onProgressChanged: onProgressChanged,
+            onLoadError: onLoadError,
+            onCaptured: onCaptured
+        )
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -106,12 +209,17 @@ private struct IsolatedOfficialLoginWebView: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         context.coordinator.lastReloadSeq = reloadSeq
+        context.coordinator.observeProgress(of: webView)
         context.coordinator.startPolling(webView: webView)
         webView.load(URLRequest(url: OfficialClient.loginURL))
         return webView
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.onLoadingChanged = onLoadingChanged
+        context.coordinator.onProgressChanged = onProgressChanged
+        context.coordinator.onLoadError = onLoadError
+        context.coordinator.onCaptured = onCaptured
         if context.coordinator.lastReloadSeq != reloadSeq {
             context.coordinator.lastReloadSeq = reloadSeq
             uiView.load(URLRequest(url: OfficialClient.loginURL))
@@ -119,63 +227,192 @@ private struct IsolatedOfficialLoginWebView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
-        coordinator.stopPolling()
+        coordinator.dismantle()
+        uiView.stopLoading()
+        uiView.navigationDelegate = nil
+        uiView.uiDelegate = nil
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
-        private let onCaptured: (OfficialSession) -> Void
+        var onLoadingChanged: (Bool) -> Void
+        var onProgressChanged: (Double) -> Void
+        var onLoadError: (String?) -> Void
+        var onCaptured: (OfficialSession) -> Void
         private var timer: Timer?
+        private var progressObservation: NSKeyValueObservation?
         private var captured = false
+        private var isDismantled = false
         var lastReloadSeq = 0
 
-        init(onCaptured: @escaping (OfficialSession) -> Void) {
+        init(
+            onLoadingChanged: @escaping (Bool) -> Void,
+            onProgressChanged: @escaping (Double) -> Void,
+            onLoadError: @escaping (String?) -> Void,
+            onCaptured: @escaping (OfficialSession) -> Void
+        ) {
+            self.onLoadingChanged = onLoadingChanged
+            self.onProgressChanged = onProgressChanged
+            self.onLoadError = onLoadError
             self.onCaptured = onCaptured
         }
 
+        deinit {
+            dismantle()
+        }
+
+        func observeProgress(of webView: WKWebView) {
+            progressObservation?.invalidate()
+            progressObservation = webView.observe(\.estimatedProgress, options: [.new]) { [weak self] view, _ in
+                let progress = view.estimatedProgress
+                DispatchQueue.main.async {
+                    guard let self, !self.isDismantled else { return }
+                    self.onProgressChanged(progress)
+                }
+            }
+        }
+
         func startPolling(webView: WKWebView) {
-            stopPolling()
+            stopTimer()
             let t = Timer(timeInterval: 1.0, repeats: true) { [weak self, weak webView] _ in
-                guard let self, let webView, !self.captured else { return }
+                guard let self, let webView, !self.captured, !self.isDismantled else { return }
                 self.checkCookies(in: webView)
             }
             RunLoop.main.add(t, forMode: .common)
             timer = t
         }
 
+        func dismantle() {
+            isDismantled = true
+            stopPolling()
+        }
+
         func stopPolling() {
+            stopTimer()
+            progressObservation?.invalidate()
+            progressObservation = nil
+        }
+
+        private func stopTimer() {
             timer?.invalidate()
             timer = nil
         }
 
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isDismantled else { return }
+                self.onLoadError(nil)
+                self.onLoadingChanged(true)
+            }
+        }
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isDismantled else { return }
+                self.onLoadError(nil)
+                self.onLoadingChanged(false)
+                self.onProgressChanged(1.0)
+            }
             checkCookies(in: webView)
         }
 
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            guard !isDismantled, !captured else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isDismantled else { return }
+                self.onLoadError(nil)
+                self.onLoadingChanged(true)
+                self.onProgressChanged(0)
+            }
+            if webView.url != nil {
+                webView.reload()
+            } else {
+                webView.load(URLRequest(url: OfficialClient.loginURL))
+            }
+        }
+
+        private static let externalAppSchemes: Set<String> = ["weixin", "weixinulapi", "wxwork", "wxworkrdm"]
+        private static let allowedWebSchemes: Set<String> = ["http", "https", "about"]
+        private static let popupWebSchemes: Set<String> = ["http", "https"]
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            handleLoadFailure(webView: webView, error: error)
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            handleLoadFailure(webView: webView, error: error)
+        }
+
+        private func handleLoadFailure(webView: WKWebView, error: Error) {
+            let nsError = error as NSError
+            let isCancelled = nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
+            let isFrameLoadInterrupted = nsError.domain == "WebKitErrorDomain" && nsError.code == 102
+            if isCancelled || isFrameLoadInterrupted {
+                if !webView.isLoading {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, !self.isDismantled else { return }
+                        self.onLoadingChanged(false)
+                    }
+                }
+                return
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isDismantled else { return }
+                self.onLoadingChanged(false)
+                self.onLoadError("页面加载失败：\(error.localizedDescription)")
+            }
+        }
+
         func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-            if navigationAction.targetFrame == nil {
+            guard let url = navigationAction.request.url else { return nil }
+            let scheme = url.scheme?.lowercased() ?? ""
+            if Self.externalAppSchemes.contains(scheme) {
+                openExternalApp(url)
+                return nil
+            }
+            if Self.popupWebSchemes.contains(scheme),
+               navigationAction.targetFrame == nil || navigationAction.targetFrame?.isMainFrame == false {
                 webView.load(navigationAction.request)
             }
             return nil
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            if let url = navigationAction.request.url,
-               let scheme = url.scheme?.lowercased(),
-               !["http", "https", "about"].contains(scheme) {
-                if ["weixin", "weixinulapi", "wxwork", "wxworkrdm"].contains(scheme) {
-                    UIApplication.shared.open(url)
-                }
+            guard let url = navigationAction.request.url else {
                 decisionHandler(.cancel)
                 return
             }
-            decisionHandler(.allow)
+            let scheme = url.scheme?.lowercased() ?? ""
+            if Self.externalAppSchemes.contains(scheme) {
+                openExternalApp(url)
+                decisionHandler(.cancel)
+                return
+            }
+            if Self.allowedWebSchemes.contains(scheme) {
+                decisionHandler(.allow)
+                return
+            }
+            decisionHandler(.cancel)
+        }
+
+        private func openExternalApp(_ url: URL) {
+            UIApplication.shared.open(url) { [weak self] success in
+                if !success {
+                    DispatchQueue.main.async {
+                        guard let self, !self.isDismantled else { return }
+                        self.onLoadError("无法打开微信或企业微信，请截屏后手动扫码登录。")
+                    }
+                }
+            }
         }
 
         private func checkCookies(in webView: WKWebView) {
             webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
-                guard let self, !self.captured else { return }
-                let official = cookies.filter {
-                    $0.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased() == "zhhq.bucm.edu.cn"
+                guard let self, !self.captured, !self.isDismantled else { return }
+                let now = Date()
+                let official = cookies.filter { cookie in
+                    let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                    let notExpired = cookie.expiresDate.map { $0 > now } ?? true
+                    return domain == "zhhq.bucm.edu.cn" && notExpired
                 }
                 var map: [String: String] = [:]
                 for cookie in official { map[cookie.name] = cookie.value }

@@ -1,0 +1,7 @@
+name = "shuttle-pay"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+[[kv_namespaces]]
+binding = "PAY_KV"
+id = "afbd1728836641a3b74d1b69b8ff2998"

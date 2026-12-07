@@ -147,6 +147,16 @@ enum PlanStatus: String, Codable {
     case completed = "COMPLETED"
     case failed = "FAILED"
     case cancelled = "CANCELLED"
+
+    var label: String {
+        switch self {
+        case .scheduled: return "待执行"
+        case .running: return "执行中"
+        case .completed: return "已完成"
+        case .failed: return "失败"
+        case .cancelled: return "已取消"
+        }
+    }
 }
 
 struct BookingPlan: Codable, Identifiable, Equatable {
@@ -246,7 +256,7 @@ struct OrderRecord: Codable, Identifiable, Equatable {
 
     var formattedFare: String {
         guard let fen = fareFen, fen >= 0 else { return "金额待确认" }
-        return String(format: "￥%.2f", Double(fen) / 100.0)
+        return String(format: "￥%.2f", locale: BeijingTime.posixLocale, Double(fen) / 100.0)
     }
 }
 
@@ -275,36 +285,79 @@ struct PersistedState: Codable {
 
 enum BeijingTime {
     static let timeZone = TimeZone(identifier: "Asia/Shanghai") ?? TimeZone(secondsFromGMT: 8 * 3600)!
+    static let posixLocale = Locale(identifier: "en_US_POSIX")
+    private static let lock = NSLock()
+
+    private static let dayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
+        f.locale = posixLocale
+        f.timeZone = timeZone
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    private static let dateTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
+        f.locale = posixLocale
+        f.timeZone = timeZone
+        f.dateFormat = "MM-dd HH:mm:ss"
+        return f
+    }()
 
     static func todayString(now: Date = Date()) -> String {
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = timeZone
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: now)
+        lock.lock()
+        defer { lock.unlock() }
+        return dayFormatter.string(from: now)
     }
 
     static func formatDateTime(_ date: Date?) -> String {
         guard let date else { return "未记录" }
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = timeZone
-        formatter.dateFormat = "MM-dd HH:mm:ss"
-        return formatter.string(from: date)
+        lock.lock()
+        defer { lock.unlock() }
+        return dateTimeFormatter.string(from: date)
+    }
+
+    static func formatCountdown(to target: Date, now: Date = Date()) -> String {
+        let diff = target.timeIntervalSince(now)
+        if diff <= 0 { return "已到开放时间" }
+        let remaining = Int(ceil(min(diff, Double(Int.max / 2))))
+        if remaining < 60 { return "\(remaining) 秒后开放" }
+        let hours = remaining / 3600
+        let minutes = (remaining % 3600) / 60
+        let seconds = remaining % 60
+        if hours > 0 {
+            return String(format: "%d小时 %02d分后开放", locale: posixLocale, hours, minutes)
+        }
+        return String(format: "%02d:%02d 后开放", locale: posixLocale, minutes, seconds)
     }
 
     /// Official booking window opens 20 minutes before departure in Beijing time.
     static func plannedOpeningDate(date: String, depart: String) -> Date? {
         let trimmedDate = date.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parts = depart.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":")
-        guard trimmedDate.count == 10, parts.count >= 2,
-              let hour = Int(parts[0]), let minute = Int(parts[1]) else { return nil }
-        let second = parts.count >= 3 ? (Int(parts[2].prefix(2)) ?? 0) : 0
-        let iso = String(format: "%@T%02d:%02d:%02d+08:00", trimmedDate, hour, minute, second)
-        let formatter = ISO8601DateFormatter()
-        guard let departure = formatter.date(from: iso) else { return nil }
+        let dateParts = trimmedDate.split(separator: "-", omittingEmptySubsequences: false)
+        let timeParts = depart.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":", omittingEmptySubsequences: false)
+        guard dateParts.count == 3,
+              dateParts[0].count == 4, dateParts[1].count == 2, dateParts[2].count == 2,
+              let year = Int(dateParts[0]), let month = Int(dateParts[1]), let day = Int(dateParts[2]),
+              timeParts.count >= 2,
+              let hour = Int(timeParts[0]), let minute = Int(timeParts[1]),
+              (0...23).contains(hour), (0...59).contains(minute) else { return nil }
+        let second = timeParts.count >= 3 ? (Int(timeParts[2].prefix(2)) ?? 0) : 0
+        guard (0...59).contains(second) else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        var comps = DateComponents()
+        comps.calendar = calendar
+        comps.timeZone = timeZone
+        comps.year = year
+        comps.month = month
+        comps.day = day
+        comps.hour = hour
+        comps.minute = minute
+        comps.second = second
+        guard comps.isValidDate(in: calendar), let departure = calendar.date(from: comps) else { return nil }
         return departure.addingTimeInterval(-20 * 60)
     }
 }

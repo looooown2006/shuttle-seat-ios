@@ -636,4 +636,298 @@ final class ShuttleSeatTests: XCTestCase {
             XCTAssertTrue(error.localizedDescription.contains("域名校验"))
         }
     }
+
+    func testLocalPaymentHandoffServerHeadDoesNotConsumeToken() async throws {
+        let server = LocalPaymentHandoffServer()
+        defer { server.stop() }
+        let handoff = PaymentHandoffData(
+            paymentUrl: "https://pay.bucm.edu.cn/PayPreService/showselect",
+            formData: GatewayFormFields(partnerid: "P-H", jsonData: "J-H", sign: "S-H")
+        )
+        let url = try await server.issueURL(for: handoff)
+
+        var headReq = URLRequest(url: url)
+        headReq.httpMethod = "HEAD"
+        let (headData, headResp) = try await URLSession.shared.data(for: headReq)
+        XCTAssertEqual((headResp as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertTrue(headData.isEmpty)
+
+        var postReq = URLRequest(url: url)
+        postReq.httpMethod = "POST"
+        let (_, postResp) = try await URLSession.shared.data(for: postReq)
+        XCTAssertEqual((postResp as? HTTPURLResponse)?.statusCode, 200)
+
+        let (_, headAfterResp) = try await URLSession.shared.data(for: headReq)
+        XCTAssertEqual((headAfterResp as? HTTPURLResponse)?.statusCode, 410)
+    }
+
+    func testLocalPaymentHandoffHTTPParserHandlesSplitReadsContentLengthAndMalformedInputs() {
+        XCTAssertEqual(
+            LocalPaymentHandoffServer.parseHTTPRequest(from: Data("GET /pay/tok".utf8)),
+            .incomplete
+        )
+        XCTAssertEqual(
+            LocalPaymentHandoffServer.parseHTTPRequest(from: Data("GET /pay/tok HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".utf8)),
+            .complete(method: "GET", target: "/pay/tok")
+        )
+        XCTAssertEqual(
+            LocalPaymentHandoffServer.parseHTTPRequest(from: Data("POST /pay/tok HTTP/1.1\r\nContent-Length: 5\r\n\r\nab".utf8)),
+            .incomplete
+        )
+        XCTAssertEqual(
+            LocalPaymentHandoffServer.parseHTTPRequest(from: Data("POST /pay/tok HTTP/1.1\r\nContent-Length: 5\r\n\r\nabcde".utf8)),
+            .complete(method: "POST", target: "/pay/tok")
+        )
+        XCTAssertEqual(
+            LocalPaymentHandoffServer.parseHTTPRequest(from: Data("POST /pay/tok HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\nabcd".utf8)),
+            .badRequest
+        )
+        XCTAssertEqual(
+            LocalPaymentHandoffServer.parseHTTPRequest(from: Data("BROKEN\r\n\r\n".utf8)),
+            .badRequest
+        )
+        XCTAssertEqual(
+            LocalPaymentHandoffServer.parseHTTPRequest(from: Data(repeating: 0x41, count: LocalPaymentHandoffServer.maxRequestBytes + 1)),
+            .payloadTooLarge
+        )
+
+        XCTAssertEqual(LocalPaymentHandoffServer.extractPath(from: "/pay/abc%2Ddef%5F1?foo=1"), "/pay/abc-def_1")
+        XCTAssertEqual(LocalPaymentHandoffServer.extractPath(from: "http://127.0.0.1:8080/pay/abc-1/"), "/pay/abc-1/")
+        XCTAssertNil(LocalPaymentHandoffServer.extractPath(from: "/pay/%ZZ"))
+        XCTAssertNil(LocalPaymentHandoffServer.extractPath(from: "/pay/bad\r\n"))
+
+        XCTAssertEqual(LocalPaymentHandoffServer.extractPayToken(from: "/pay/Abc_123-xyz"), "Abc_123-xyz")
+        XCTAssertEqual(LocalPaymentHandoffServer.extractPayToken(from: "/pay/Abc_123-xyz/"), "Abc_123-xyz")
+        XCTAssertNil(LocalPaymentHandoffServer.extractPayToken(from: "/pay/"))
+        XCTAssertNil(LocalPaymentHandoffServer.extractPayToken(from: "/pay/a/b"))
+        XCTAssertNil(LocalPaymentHandoffServer.extractPayToken(from: "/pay/../secret"))
+    }
+
+    func testLocalPaymentHandoffServerTrailingSlashEscapingHeadLengthAndRestart() async throws {
+        let server = LocalPaymentHandoffServer()
+        defer { server.stop() }
+
+        // Rejects whitespace/control chars in paymentUrl and empty form fields
+        do {
+            _ = try await server.issueURL(for: PaymentHandoffData(paymentUrl: "https://pay.bucm.edu.cn/a b", formData: nil))
+            XCTFail("Expected whitespace URL rejection")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("域名校验"))
+        }
+        do {
+            _ = try await server.issueURL(for: PaymentHandoffData(
+                paymentUrl: "https://pay.bucm.edu.cn/PayPreService/showselect",
+                formData: GatewayFormFields(partnerid: " ", jsonData: "J", sign: "S")
+            ))
+            XCTFail("Expected blank formData rejection")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("不完整"))
+        }
+
+        let handoff = PaymentHandoffData(
+            paymentUrl: "https://pay.bucm.edu.cn/PayPreService/showselect?a=1&b=2",
+            formData: GatewayFormFields(partnerid: "P<\"1\">", jsonData: "{\"x\":\"'&<script>\"}", sign: "S-1")
+        )
+        let url = try await server.issueURL(for: handoff)
+        let trailingURL = URL(string: url.absoluteString + "/?from=wx")!
+
+        // HEAD matches GET Content-Length and does not consume token
+        var headReq = URLRequest(url: trailingURL)
+        headReq.httpMethod = "HEAD"
+        let (headData, headResp) = try await URLSession.shared.data(for: headReq)
+        XCTAssertEqual((headResp as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertTrue(headData.isEmpty)
+
+        // Unsupported method returns 405 without consuming token
+        var putReq = URLRequest(url: url)
+        putReq.httpMethod = "PUT"
+        let (_, putResp) = try await URLSession.shared.data(for: putReq)
+        XCTAssertEqual((putResp as? HTTPURLResponse)?.statusCode, 405)
+
+        // GET with trailing slash returns confirmation page with normalized action path
+        let (getData, getResp) = try await URLSession.shared.data(from: trailingURL)
+        XCTAssertEqual((getResp as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual((headResp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Length"), String(getData.count))
+        let getHtml = String(data: getData, encoding: .utf8) ?? ""
+        XCTAssertTrue(getHtml.contains("action=\"\(url.path)\""))
+
+        // POST consumes token and escapes HTML special chars
+        var postReq = URLRequest(url: url)
+        postReq.httpMethod = "POST"
+        let (postData, postResp) = try await URLSession.shared.data(for: postReq)
+        XCTAssertEqual((postResp as? HTTPURLResponse)?.statusCode, 200)
+        let postHtml = String(data: postData, encoding: .utf8) ?? ""
+        XCTAssertTrue(postHtml.contains("https://pay.bucm.edu.cn/PayPreService/showselect?a=1&amp;b=2"))
+        XCTAssertTrue(postHtml.contains("P&lt;&quot;1&quot;&gt;"))
+        XCTAssertTrue(postHtml.contains("&lt;script&gt;"))
+        XCTAssertTrue(postHtml.contains("<noscript>"))
+
+        // Stop and cleanly restart server for a new handoff
+        server.stop()
+        let restartedURL = try await server.issueURL(for: handoff)
+        let (_, restartedResp) = try await URLSession.shared.data(from: restartedURL)
+        XCTAssertEqual((restartedResp as? HTTPURLResponse)?.statusCode, 200)
+    }
+
+    @MainActor
+    func testPaymentRelayPingChecksAuthAndHandlesEmptyConfig() async throws {
+        let (store, _) = makeStore()
+        defer {
+            store.paymentRelayURL = ""
+            store.paymentRelaySecret = ""
+        }
+
+        store.paymentRelayURL = ""
+        let localMsg = try await store.testPaymentRelay()
+        XCTAssertTrue(localMsg.contains("本机"))
+
+        store.paymentRelayURL = "https://shuttle-pay.example.workers.dev/pay/ignored"
+        store.paymentRelaySecret = "ping-secret"
+        MockURLProtocol.handler = { request in
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.url?.absoluteString, "https://shuttle-pay.example.workers.dev/ping")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer ping-secret")
+            return (200, self.jsonData(["ok": true]))
+        }
+        let okMsg = try await store.testPaymentRelay()
+        XCTAssertTrue(okMsg.contains("正常"))
+
+        MockURLProtocol.handler = { _ in (401, self.jsonData(["ok": false])) }
+        do {
+            _ = try await store.testPaymentRelay()
+            XCTFail("Expected 401 relay error")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("401"))
+        }
+    }
+
+    @MainActor
+    func testClearHistoryPreservesActiveUnpaidAndUnknownRecords() throws {
+        let (store, vault) = makeStore()
+        let savedPrefs = store.defaultSeatPreferences
+        defer { store.defaultSeatPreferences = savedPrefs }
+
+        store.defaultSeatPreferences = [.window, .largeSpace, .frontRow, .aisle, .door, .emergencyExit, .random]
+        XCTAssertEqual(store.defaultSeatPreferences.first, .window)
+        store.resetDefaultSeatPreferences()
+        XCTAssertEqual(store.defaultSeatPreferences, SeatPreference.defaultOrder)
+
+        let now = Date()
+        let seat = SeatInfo(seq: 1, label: "1座", officialSeatDesc: "1座", available: true, row: 1, storySeq: 1, side: "left", isWindow: false, isAisle: true, nearDoor: false, nearEmergencyExit: false, selectionPreference: nil)
+        func makePlan(id: String, status: PlanStatus) -> BookingPlan {
+            BookingPlan(
+                id: id, mode: .single, seatMode: .auto, seatPreferences: [.random],
+                accountIds: ["official-A"], accountSlots: [.A], accountUserNos: ["U1"],
+                manualSeats: [], routeId: "r1", routeLabel: "R", date: "2026-12-01", depart: "20:40",
+                startSite: "A", endSite: "B", roadSite: "B", vehicleId: "v1", shiftId: "s1", shiftDirection: 1,
+                canMendCode: "2", startSiteId: "1", endSiteId: "2", startSiteNum: 1, endSiteNum: 2,
+                officialOpenAt: now, preflightAt: now, status: status, error: nil, createdAt: now, updatedAt: now
+            )
+        }
+        try vault.save(PaymentHandoffData(paymentUrl: "https://pay.bucm.edu.cn/PayPreService/showselect", formData: nil), key: "payment:ord-failed")
+        try vault.save(PaymentHandoffData(paymentUrl: "https://pay.bucm.edu.cn/PayPreService/showselect", formData: nil), key: "payment:ord-unpaid")
+
+        store.plans = [
+            makePlan(id: "p-sched", status: .scheduled),
+            makePlan(id: "p-done", status: .completed),
+            makePlan(id: "p-unknown", status: .failed)
+        ]
+        store.tasks = [
+            BookingTask(
+                id: "t-failed", planId: "p-done", routeLabel: "R", date: "2026-12-01", depart: "20:40", mode: .single, status: .failed,
+                orders: [OrderRecord(id: "ord-failed", accountId: "official-A", slot: .A, seat: seat, selectionReason: "A", status: .failed, orderId: nil, fareFen: 500, hasPayment: false, paymentError: nil, error: "err", submittedAt: now, createdAt: now, updatedAt: now)],
+                error: "err", preflightStartedAt: now, officialOpenObservedAt: now, seatRequestStartedAt: now, createdAt: now, updatedAt: now
+            ),
+            BookingTask(
+                id: "t-unpaid", planId: "p-done", routeLabel: "R", date: "2026-12-01", depart: "20:40", mode: .single, status: .paymentPending,
+                orders: [OrderRecord(id: "ord-unpaid", accountId: "official-A", slot: .A, seat: seat, selectionReason: "A", status: .success, orderId: "O1", fareFen: 500, hasPayment: true, paymentError: nil, error: nil, submittedAt: now, createdAt: now, updatedAt: now)],
+                error: nil, preflightStartedAt: now, officialOpenObservedAt: now, seatRequestStartedAt: now, createdAt: now, updatedAt: now
+            ),
+            BookingTask(
+                id: "t-unknown", planId: "p-unknown", routeLabel: "R", date: "2026-12-01", depart: "20:40", mode: .single, status: .resultUnknown,
+                orders: [OrderRecord(id: "ord-unk", accountId: "official-A", slot: .A, seat: seat, selectionReason: "A", status: .unknown, orderId: nil, fareFen: 500, hasPayment: false, paymentError: nil, error: "timeout", submittedAt: now, createdAt: now, updatedAt: now)],
+                error: "timeout", preflightStartedAt: now, officialOpenObservedAt: now, seatRequestStartedAt: now, createdAt: now, updatedAt: now
+            )
+        ]
+
+        XCTAssertTrue(store.hasClearableHistory)
+        let removed = store.clearHistory()
+        XCTAssertEqual(removed, 2) // p-done + t-failed
+        XCTAssertEqual(Set(store.plans.map(\.id)), Set(["p-sched", "p-unknown"]))
+        XCTAssertEqual(Set(store.tasks.map(\.id)), Set(["t-unpaid", "t-unknown"]))
+        XCTAssertNil(store.paymentHandoff(for: "ord-failed"))
+        XCTAssertNotNil(store.paymentHandoff(for: "ord-unpaid"))
+    }
+
+    func testPlanStatusLabelsAndCountdownFormatting() {
+        XCTAssertEqual(PlanStatus.scheduled.label, "待执行")
+        XCTAssertEqual(PlanStatus.completed.label, "已完成")
+        XCTAssertEqual(PlanStatus.failed.label, "失败")
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        XCTAssertEqual(BeijingTime.formatCountdown(to: base.addingTimeInterval(45), now: base), "45 秒后开放")
+        XCTAssertEqual(BeijingTime.formatCountdown(to: base.addingTimeInterval(125), now: base), "02:05 后开放")
+        XCTAssertEqual(BeijingTime.formatCountdown(to: base.addingTimeInterval(-1), now: base), "已到开放时间")
+    }
+
+    func testBackendSecurityDateAndManualBlockedSeatRegressions() {
+        XCTAssertNil(BeijingTime.plannedOpeningDate(date: "2026-02-30", depart: "10:00"))
+        XCTAssertNil(BeijingTime.plannedOpeningDate(date: "2026-12-01", depart: "25:00"))
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        XCTAssertTrue(BeijingTime.formatCountdown(to: .distantFuture, now: base).contains("小时"))
+
+        XCTAssertFalse(OfficialClient.isTrustedPaymentURL("https://pay.bucm.edu.cn/a b"))
+        XCTAssertFalse(OfficialClient.isTrustedPaymentURL("https://.pay.bucm.edu.cn/pay"))
+        XCTAssertFalse(OfficialClient.isTrustedPaymentURL("https://pay..bucm.edu.cn/pay"))
+        XCTAssertThrowsError(try OfficialClient.parseSessionInput("=="))
+
+        let seat1 = SeatInfo(seq: 1, label: "1", officialSeatDesc: "1", available: true, row: 1, storySeq: 1, side: "left", isWindow: false, isAisle: true, nearDoor: false, nearEmergencyExit: false, selectionPreference: nil)
+        let seat2 = SeatInfo(seq: 2, label: "2", officialSeatDesc: "2", available: true, row: 1, storySeq: 1, side: "left", isWindow: true, isAisle: false, nearDoor: false, nearEmergencyExit: false, selectionPreference: nil)
+        let now = Date()
+        let manualPlan = BookingPlan(
+            id: "pm", mode: .dual, seatMode: .manual, seatPreferences: [.random],
+            accountIds: ["official-A", "official-B"], accountSlots: [.A, .B], accountUserNos: ["U1", "U2"],
+            manualSeats: [seat1, seat2], routeId: "r1", routeLabel: "R", date: "2026-12-01", depart: "20:40",
+            startSite: "A", endSite: "B", roadSite: "B", vehicleId: "v1", shiftId: "s1", shiftDirection: 1,
+            canMendCode: "2", startSiteId: "1", endSiteId: "2", startSiteNum: 1, endSiteNum: 2,
+            officialOpenAt: now, preflightAt: now, status: .scheduled, error: nil, createdAt: now, updatedAt: now
+        )
+        XCTAssertEqual(SeatRanking.rankSeats(seats: [seat1, seat2], plan: manualPlan, blockedSeqs: [1]).map(\.seq), [2])
+    }
+
+    func testGatewayEncodesPlusInSidRejectsNullMutatingBodyAndRelayEdgeCases() async throws {
+        let client = makeClient()
+        let session = OfficialSession(sid: "abc+def/123==", cookie: "sid=abc+def/123==")
+
+        var capturedURLString: String?
+        MockURLProtocol.handler = { request in
+            capturedURLString = request.url?.absoluteString
+            return (200, Data(#"{"code": 0, "body": null}"#.utf8))
+        }
+        do {
+            _ = try await client.gateway(session: session, service: "web.whimbrel.usns.reservation.vehicle.add", mutating: true)
+            XCTFail("Expected mutating null body to fail as resultUnknown")
+        } catch let error as GatewayError {
+            XCTAssertTrue(error.resultUnknown)
+        }
+        XCTAssertTrue(capturedURLString?.contains("sid=abc%2Bdef") == true)
+
+        MockURLProtocol.handler = { _ in (200, self.jsonData(["ok": false])) }
+        do {
+            try await client.testRemoteHandoffRelay(relayBaseURL: "https://shuttle-pay.example.workers.dev", secret: "sec")
+            XCTFail("Expected ping ok:false rejection")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("响应无效"))
+        }
+
+        let handoff = PaymentHandoffData(paymentUrl: "https://pay.bucm.edu.cn/PayPreService/showselect", formData: nil)
+        MockURLProtocol.handler = { _ in
+            (200, self.jsonData(["ok": true, "url": "https://shuttle-pay.example.workers.dev/pay/AbCdEfGhIjKlMnOpQrStUv?extra=1"]))
+        }
+        do {
+            _ = try await client.createRemoteHandoffURL(relayBaseURL: "https://shuttle-pay.example.workers.dev", secret: "sec", handoff: handoff)
+            XCTFail("Expected relay URL with query string to be rejected")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("不匹配"))
+        }
+    }
 }

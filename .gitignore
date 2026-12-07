@@ -5,3 +5,4 @@ dist/
 ShuttleSeat.xcodeproj/
 xcuserdata/
 DerivedData/
+.wrangler/

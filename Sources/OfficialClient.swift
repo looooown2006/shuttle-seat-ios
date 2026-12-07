@@ -50,6 +50,7 @@ final class OfficialClient {
     ]
 
     private let session: URLSession
+    private let relaySession: URLSession
 
     init(timeout: TimeInterval = 5.0, protocolClasses: [AnyClass]? = nil) {
         let config = URLSessionConfiguration.ephemeral
@@ -62,14 +63,33 @@ final class OfficialClient {
             config.protocolClasses = protocolClasses
         }
         self.session = URLSession(configuration: config)
+
+        let relayConfig = URLSessionConfiguration.ephemeral
+        relayConfig.timeoutIntervalForRequest = 15.0
+        relayConfig.timeoutIntervalForResource = 20.0
+        relayConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+        relayConfig.httpCookieStorage = nil
+        relayConfig.httpShouldSetCookies = false
+        if let protocolClasses {
+            relayConfig.protocolClasses = protocolClasses
+        }
+        self.relaySession = URLSession(configuration: relayConfig)
+    }
+
+    deinit {
+        session.finishTasksAndInvalidate()
+        relaySession.finishTasksAndInvalidate()
     }
 
     static func isTrustedPaymentURL(_ urlString: String?) -> Bool {
-        guard let urlString, let url = URL(string: urlString),
+        guard let urlString, !urlString.isEmpty,
+              urlString.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value != 0x7F }),
+              let url = URL(string: urlString),
               url.scheme?.lowercased() == "https",
               url.user == nil, url.password == nil,
               url.port == nil || url.port == 443,
-              let host = url.host?.lowercased() else { return false }
+              let host = url.host?.lowercased(),
+              !host.isEmpty, !host.hasPrefix("."), !host.contains("..") else { return false }
         return trustedPaymentHosts.contains { allowed in
             host == allowed || host.hasSuffix(".\(allowed)")
         }
@@ -90,7 +110,7 @@ final class OfficialClient {
         guard trimmed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value <= 0x7E }) else {
             throw GatewayError("Cookie 或 sid 包含非法控制字符或非 ASCII 字符")
         }
-        let isBareSid = !trimmed.contains(";") && (trimmed.firstIndex(of: "=").map { trimmed[$0...].allSatisfy { $0 == "=" } } ?? true)
+        let isBareSid = !trimmed.contains(";") && (trimmed.firstIndex(of: "=").map { $0 != trimmed.startIndex && trimmed[$0...].allSatisfy { $0 == "=" } } ?? true)
         if isBareSid {
             guard isValidSid(trimmed) else { throw GatewayError("sid 格式无效，请重新复制") }
             return OfficialSession(sid: trimmed, cookie: "sid=\(trimmed)")
@@ -190,6 +210,8 @@ final class OfficialClient {
             queryItems.append(URLQueryItem(name: key, value: value))
         }
         components.queryItems = queryItems
+        // URLComponents leaves '+' unencoded; encode as %2B so base64 sid/params are not decoded as spaces.
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         guard let url = components.url else { throw GatewayError("官方网关地址构造失败") }
 
         var request = URLRequest(url: url)
@@ -203,7 +225,7 @@ final class OfficialClient {
             (data, response) = try await session.data(for: request)
         } catch {
             let nsError = error as NSError
-            let timedOut = nsError.code == NSURLErrorTimedOut
+            let timedOut = nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorTimedOut
             throw GatewayError(
                 timedOut ? "官方接口请求超时" : "官方接口网络请求失败：\(error.localizedDescription)",
                 code: timedOut ? "GATEWAY_TIMEOUT" : "GATEWAY_NETWORK_ERROR",
@@ -236,7 +258,7 @@ final class OfficialClient {
             let message = stringValue(json["message"]) ?? stringValue(json["msg"]) ?? stringValue(json["error"]) ?? "官方接口错误 \(code)"
             throw GatewayError(message, code: String(code), retryable: false, resultUnknown: false)
         }
-        guard let body = json["body"] else {
+        guard let body = json["body"], !(mutating && body is NSNull) else {
             throw GatewayError("官方接口响应缺少 body", resultUnknown: mutating)
         }
         return body
@@ -247,7 +269,9 @@ final class OfficialClient {
             throw GatewayError("支付链接未通过域名校验")
         }
         let trimmedBase = relayBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let baseURL = URL(string: trimmedBase),
+        guard !trimmedBase.isEmpty,
+              trimmedBase.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value != 0x7F }),
+              let baseURL = URL(string: trimmedBase),
               baseURL.scheme?.lowercased() == "https",
               let baseHost = baseURL.host, !baseHost.isEmpty,
               baseURL.user == nil, baseURL.password == nil else {
@@ -265,6 +289,9 @@ final class OfficialClient {
         guard !trimmedSecret.isEmpty else {
             throw GatewayError("请在「设置」填写公网支付中转访问密钥")
         }
+        guard trimmedSecret.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value <= 0x7E }) else {
+            throw GatewayError("支付中转访问密钥包含非法字符，请核对设置")
+        }
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.timeoutInterval = 15
@@ -275,7 +302,7 @@ final class OfficialClient {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await relaySession.data(for: request)
         } catch {
             throw GatewayError("连接支付中转服务失败：\(error.localizedDescription)")
         }
@@ -288,16 +315,79 @@ final class OfficialClient {
         }
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let urlString = stringValue(json["url"]),
+              urlString.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value != 0x7F }),
               let resultURL = URL(string: urlString),
               resultURL.scheme?.lowercased() == "https",
               resultURL.host?.lowercased() == baseHost.lowercased(),
               (resultURL.port ?? 443) == (baseURL.port ?? 443),
               resultURL.user == nil,
               resultURL.password == nil,
+              resultURL.query == nil,
+              resultURL.fragment == nil,
               resultURL.path.hasPrefix("/pay/") else {
             throw GatewayError("支付中转服务返回的链接无效或域名不匹配")
         }
+        let token = String(resultURL.path.dropFirst("/pay/".count))
+        guard !token.isEmpty, !token.contains("/"), token != ".", !token.contains("..") else {
+            throw GatewayError("支付中转服务返回的链接无效或域名不匹配")
+        }
         return resultURL
+    }
+
+    func testRemoteHandoffRelay(relayBaseURL: String, secret: String) async throws {
+        let trimmedBase = relayBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBase.isEmpty,
+              trimmedBase.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value != 0x7F }),
+              let baseURL = URL(string: trimmedBase),
+              baseURL.scheme?.lowercased() == "https",
+              let baseHost = baseURL.host, !baseHost.isEmpty,
+              baseURL.user == nil, baseURL.password == nil else {
+            throw GatewayError("公网支付中转地址必须为有效的 HTTPS 地址")
+        }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = baseHost
+        components.port = baseURL.port
+        components.path = "/ping"
+        guard let endpoint = components.url else {
+            throw GatewayError("公网支付中转地址无效")
+        }
+        let trimmedSecret = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSecret.isEmpty else {
+            throw GatewayError("请在「设置」填写公网支付中转访问密钥")
+        }
+        guard trimmedSecret.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value <= 0x7E }) else {
+            throw GatewayError("支付中转访问密钥包含非法字符，请核对设置")
+        }
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 8
+        request.setValue("Bearer \(trimmedSecret)", forHTTPHeaderField: "Authorization")
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await relaySession.data(for: request)
+        } catch {
+            throw GatewayError("连接支付中转服务失败：\(error.localizedDescription)")
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw GatewayError("支付中转服务响应无效")
+        }
+        switch http.statusCode {
+        case 200...299:
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (json["ok"] as? Bool) == true else {
+                throw GatewayError("支付中转服务响应无效，请检查地址是否为支付中转 Worker")
+            }
+            return
+        case 401:
+            throw GatewayError("支付中转密钥错误（HTTP 401），请核对设置")
+        case 404:
+            throw GatewayError("中转地址可达，但 Worker 需重新部署以支持连通性检测")
+        default:
+            throw GatewayError("支付中转服务返回 HTTP \(http.statusCode)")
+        }
     }
 
     func fetchUserInfo(session auth: OfficialSession, slot: AccountSlot) async throws -> AccountRecord {
@@ -540,7 +630,10 @@ final class OfficialClient {
         if let formDict,
            let partnerid = stringValue(formDict["partnerid"]) ?? stringValue(formDict["partnerId"]),
            let jsonData = stringValue(formDict["jsonData"]) ?? stringValue(formDict["json_data"]),
-           let sign = stringValue(formDict["sign"]) {
+           let sign = stringValue(formDict["sign"]),
+           !partnerid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !jsonData.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !sign.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             formData = GatewayFormFields(partnerid: partnerid, jsonData: jsonData, sign: sign)
         } else {
             formData = nil
@@ -627,12 +720,17 @@ final class OfficialClient {
     private func intValue(_ value: Any?) -> Int? {
         if let n = value as? NSNumber {
             if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+            if CFGetTypeID(n) == CFNumberGetTypeID(), !CFNumberIsFloatType(n) {
+                guard n.compare(NSNumber(value: Int.min)) != .orderedAscending,
+                      n.compare(NSNumber(value: Int.max)) != .orderedDescending else { return nil }
+                return n.intValue
+            }
             let d = n.doubleValue
             guard d.isFinite, d.rounded(.towardZero) == d,
-                  d >= Double(Int.min), d <= Double(Int.max) else { return nil }
+                  d >= Double(Int.min), d < Double(Int.max) else { return nil }
             return Int(d)
         }
-        if let s = value as? String { return Int(s) }
+        if let s = value as? String { return Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
         return nil
     }
 

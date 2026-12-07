@@ -6,125 +6,233 @@ struct PaymentWebSheet: View {
     let order: OrderRecord
     let handoff: PaymentHandoffData
     @Environment(\.dismiss) private var dismiss
+
     @State private var confirmed = false
-    @State private var openAppError: String?
     @State private var wechatLinkText: String?
     @State private var wechatLinkIsPublic = false
     @State private var handoffError: String?
     @State private var isIssuingLink = false
+    @State private var isWebLoading = false
+    @State private var webProgress: Double = 0
+    @State private var webError: String?
+    @State private var webReloadSeq = 0
 
     private var isTrustedPaymentTarget: Bool {
         OfficialClient.isTrustedPaymentURL(handoff.paymentUrl)
+    }
+
+    private var isPublicRelayConfigured: Bool {
+        !store.paymentRelayURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
         NavigationStack {
             Group {
                 if !isTrustedPaymentTarget {
-                    VStack(spacing: 14) {
-                        Image(systemName: "exclamationmark.shield.fill")
-                            .font(.system(size: 44))
-                            .foregroundStyle(.red)
-                        Text("支付链接未通过域名校验")
-                            .font(.title3.bold())
-                        Text("检测到非受信任的支付目标，已阻止打开，请前往官方账号核对支付。")
-                            .font(.footnote)
-                            .multilineTextAlignment(.center)
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal)
-                    }
-                    .padding()
+                    untrustedTargetView
                 } else if !confirmed {
-                    VStack(spacing: 16) {
-                        Image(systemName: "creditcard.fill")
-                            .font(.system(size: 44))
-                            .foregroundStyle(.green)
-                        Text("微信支付交接")
-                            .font(.title2.bold())
-                        Text("订单号：\(order.orderId ?? order.id)\n座位：\(order.seat.label) · 金额：\(order.formattedFare)")
-                            .multilineTextAlignment(.center)
-                            .foregroundStyle(.secondary)
-                        Text("学校收银台仅支持在真微信内调起微信支付。点击下方按钮复制一次性链接，粘贴到微信「文件传输助手」点开即可付款。")
-                            .font(.footnote)
-                            .multilineTextAlignment(.center)
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal)
-
-                        Button {
-                            Task { await copyAndOpenWeChat(openWeChat: true) }
-                        } label: {
-                            Text(isIssuingLink ? "正在生成链接…" : "复制微信支付链接并打开微信")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.green)
-                        .disabled(isIssuingLink)
-                        .padding(.horizontal)
-
-                        Button {
-                            Task { await copyAndOpenWeChat(openWeChat: false) }
-                        } label: {
-                            Text("仅复制链接（发给第二个人或文件传输助手）")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(isIssuingLink)
-                        .padding(.horizontal)
-
-                        if let wechatLinkText {
-                            VStack(spacing: 6) {
-                                Text(wechatLinkIsPublic
-                                     ? "已复制公网链接（10 分钟一次性有效，可发给自己或第二个人微信直接打开）："
-                                     : "已复制本机链接（仅限本台 iPhone 微信打开；发给别人请先在「设置」配置公网中转）：")
-                                    .font(.caption)
-                                    .foregroundStyle(wechatLinkIsPublic ? .green : .orange)
-                                Text(wechatLinkText)
-                                    .font(.caption2.monospaced())
-                                    .textSelection(.enabled)
-                                    .lineLimit(2)
-                            }
-                            .padding(.horizontal)
-                        }
-                        if let handoffError {
-                            Text(handoffError)
-                                .font(.footnote)
-                                .foregroundStyle(.red)
-                                .padding(.horizontal)
-                        }
-
-                        Button("仍在 App 内打开官方支付页（可能报 H5 异常）") {
-                            confirmed = true
-                        }
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    }
-                    .padding()
+                    handoffOptionsView
                 } else {
-                    VStack(spacing: 0) {
-                        if let openAppError {
-                            Text(openAppError)
-                                .font(.footnote)
-                                .foregroundStyle(.red)
-                                .padding(10)
-                                .frame(maxWidth: .infinity)
-                                .background(Color.red.opacity(0.12))
-                        }
-                        PaymentGatewayWebView(handoff: handoff) { err in
-                            openAppError = err
-                        }
-                    }
+                    inAppWebView
                 }
             }
-            .navigationTitle("官方支付交接")
+            .navigationTitle("订单支付")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
                 }
+                if confirmed {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button("返回") {
+                            confirmed = false
+                            isWebLoading = false
+                            webProgress = 0
+                            webError = nil
+                        }
+                    }
+                }
             }
         }
     }
 
+    private var untrustedTargetView: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "exclamationmark.shield.fill")
+                .font(.system(size: 44))
+                .foregroundStyle(AppTheme.danger)
+            Text("链接校验未通过")
+                .font(.title3.bold())
+            Text("目标地址不受信任，已阻止打开。请前往官方渠道核对支付。")
+                .font(.footnote)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding()
+    }
+
+    private var handoffOptionsView: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                orderSummaryCard
+
+                Text("复制链接后粘贴到微信打开，即可完成支付。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 2)
+
+                VStack(spacing: 10) {
+                    Button {
+                        Task { @MainActor in await copyAndOpenWeChat(openWeChat: true) }
+                    } label: {
+                        PrimaryActionButtonLabel(
+                            title: isIssuingLink ? "正在生成链接…" : "复制链接并打开微信",
+                            icon: "doc.on.doc.fill",
+                            isLoading: isIssuingLink
+                        )
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(AppTheme.wechatGreen)
+                    .disabled(isIssuingLink)
+
+                    Button {
+                        Task { @MainActor in await copyAndOpenWeChat(openWeChat: false) }
+                    } label: {
+                        Text("仅复制链接")
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isIssuingLink)
+                }
+
+                if let wechatLinkText {
+                    generatedLinkCard(wechatLinkText)
+                }
+
+                if let handoffError {
+                    NoticeBanner(message: handoffError, isError: true)
+                }
+
+                Button("在应用内打开支付页") {
+                    webError = nil
+                    webProgress = 0
+                    isWebLoading = true
+                    confirmed = true
+                }
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .disabled(isIssuingLink)
+                .padding(.top, 4)
+            }
+            .padding()
+        }
+        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+    }
+
+    private var orderSummaryCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                SlotAvatar(slot: order.slot)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("座位 \(order.seat.label)")
+                        .font(.headline)
+                    Text("订单号 \(order.orderId ?? order.id)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 8)
+                Text(order.formattedFare)
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(AppTheme.accent)
+            }
+
+            Divider()
+
+            HStack {
+                Text("当前链接模式")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                StatusBadge(
+                    text: isPublicRelayConfigured ? "公网链接 · 可发给他人" : "本机链接 · 仅本机打开",
+                    tone: isPublicRelayConfigured ? .success : .warning
+                )
+            }
+        }
+        .padding(14)
+        .background(
+            Color(uiColor: .secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: AppTheme.cardRadius, style: .continuous)
+        )
+    }
+
+    private func generatedLinkCard(_ linkText: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(wechatLinkIsPublic ? "已复制公网链接" : "已复制本机链接")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(wechatLinkIsPublic ? AppTheme.success : AppTheme.warning)
+                Spacer()
+                StatusBadge(
+                    text: "10 分钟内单次有效",
+                    tone: wechatLinkIsPublic ? .success : .warning
+                )
+            }
+            Text(linkText)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .lineLimit(3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(12)
+        .background(
+            Color(uiColor: .secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: AppTheme.cardRadius, style: .continuous)
+        )
+    }
+
+    private var inAppWebView: some View {
+        VStack(spacing: 0) {
+            if isWebLoading {
+                ProgressView(value: min(max(webProgress, 0.08), 1.0), total: 1.0)
+                    .progressViewStyle(.linear)
+                    .tint(AppTheme.accent)
+            }
+            if let webError {
+                NoticeBanner(message: webError, isError: true, actionTitle: "重试") {
+                    self.webError = nil
+                    webProgress = 0
+                    isWebLoading = true
+                    webReloadSeq += 1
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+            }
+            PaymentGatewayWebView(
+                handoff: handoff,
+                reloadSeq: webReloadSeq,
+                onLoadingChanged: { loading in
+                    isWebLoading = loading
+                },
+                onProgressChanged: { progress in
+                    webProgress = progress
+                },
+                onError: { err in
+                    webError = err
+                }
+            )
+        }
+    }
+
+    @MainActor
     private func copyAndOpenWeChat(openWeChat: Bool) async {
         guard !isIssuingLink else { return }
         isIssuingLink = true
@@ -139,7 +247,7 @@ struct PaymentWebSheet: View {
                 UIApplication.shared.open(wxURL) { success in
                     if !success {
                         DispatchQueue.main.async {
-                            handoffError = "链接已复制，请手动切到微信粘贴到「文件传输助手」或对方聊天框打开。"
+                            handoffError = "链接已复制，请手动切到微信粘贴打开。"
                         }
                     }
                 }
@@ -152,10 +260,17 @@ struct PaymentWebSheet: View {
 
 private struct PaymentGatewayWebView: UIViewRepresentable {
     let handoff: PaymentHandoffData
-    let onOpenAppFailed: (String) -> Void
+    let reloadSeq: Int
+    let onLoadingChanged: (Bool) -> Void
+    let onProgressChanged: (Double) -> Void
+    let onError: (String?) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onOpenAppFailed: onOpenAppFailed)
+        Coordinator(
+            onLoadingChanged: onLoadingChanged,
+            onProgressChanged: onProgressChanged,
+            onError: onError
+        )
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -163,17 +278,39 @@ private struct PaymentGatewayWebView: UIViewRepresentable {
         config.websiteDataStore = .nonPersistent()
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
+        context.coordinator.lastReloadSeq = reloadSeq
+        context.coordinator.observeProgress(of: webView)
+        loadPayment(into: webView)
+        return webView
+    }
 
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.onLoadingChanged = onLoadingChanged
+        context.coordinator.onProgressChanged = onProgressChanged
+        context.coordinator.onError = onError
+        if context.coordinator.lastReloadSeq != reloadSeq {
+            context.coordinator.lastReloadSeq = reloadSeq
+            loadPayment(into: uiView)
+        }
+    }
+
+    private func loadPayment(into webView: WKWebView) {
         guard OfficialClient.isTrustedPaymentURL(handoff.paymentUrl) else {
-            return webView
+            DispatchQueue.main.async {
+                onLoadingChanged(false)
+                onError("支付链接未通过安全校验")
+            }
+            return
         }
 
         if let form = handoff.formData {
             let html = """
             <!doctype html>
-            <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
-            <body style="font-family:-apple-system,sans-serif;padding:24px;text-align:center">
-            <p>正在打开官方支付页…</p>
+            <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+            <style>:root{color-scheme:light dark;}body{font-family:-apple-system,sans-serif;padding:24px;text-align:center;}</style></head>
+            <body>
+            <p>正在打开支付页…</p>
             <form id="f" method="post" action="\(escapeHtml(handoff.paymentUrl))">
               <input type="hidden" name="partnerid" value="\(escapeHtml(form.partnerid))">
               <input type="hidden" name="jsonData" value="\(escapeHtml(form.jsonData))">
@@ -183,13 +320,27 @@ private struct PaymentGatewayWebView: UIViewRepresentable {
             </body></html>
             """
             webView.loadHTMLString(html, baseURL: URL(string: "https://zhhq.bucm.edu.cn/"))
+        } else if OfficialClient.paymentNeedsGatewayFields(handoff.paymentUrl) {
+            DispatchQueue.main.async {
+                onLoadingChanged(false)
+                onError("支付表单数据不完整，请前往官方账号完成支付")
+            }
         } else if let url = URL(string: handoff.paymentUrl) {
             webView.load(URLRequest(url: url))
+        } else {
+            DispatchQueue.main.async {
+                onLoadingChanged(false)
+                onError("支付链接格式无效")
+            }
         }
-        return webView
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        coordinator.invalidate()
+        uiView.stopLoading()
+        uiView.navigationDelegate = nil
+        uiView.uiDelegate = nil
+    }
 
     private func escapeHtml(_ value: String) -> String {
         value
@@ -200,35 +351,159 @@ private struct PaymentGatewayWebView: UIViewRepresentable {
             .replacingOccurrences(of: "'", with: "&#39;")
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
-        private let onOpenAppFailed: (String) -> Void
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        private static let externalAppSchemes: Set<String> = ["weixin", "weixinulapi", "alipay", "alipays"]
+        private static let allowedWebSchemes: Set<String> = ["http", "https", "about"]
+        private static let popupWebSchemes: Set<String> = ["http", "https"]
 
-        init(onOpenAppFailed: @escaping (String) -> Void) {
-            self.onOpenAppFailed = onOpenAppFailed
+        var onLoadingChanged: (Bool) -> Void
+        var onProgressChanged: (Double) -> Void
+        var onError: (String?) -> Void
+        var lastReloadSeq = 0
+        private var progressObservation: NSKeyValueObservation?
+        private var isDismantled = false
+
+        init(
+            onLoadingChanged: @escaping (Bool) -> Void,
+            onProgressChanged: @escaping (Double) -> Void,
+            onError: @escaping (String?) -> Void
+        ) {
+            self.onLoadingChanged = onLoadingChanged
+            self.onProgressChanged = onProgressChanged
+            self.onError = onError
         }
 
-        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        deinit {
+            invalidate()
+        }
+
+        func observeProgress(of webView: WKWebView) {
+            progressObservation?.invalidate()
+            progressObservation = webView.observe(\.estimatedProgress, options: [.new]) { [weak self] view, _ in
+                let value = view.estimatedProgress
+                DispatchQueue.main.async {
+                    guard let self, !self.isDismantled else { return }
+                    self.onProgressChanged(value)
+                }
+            }
+        }
+
+        func invalidate() {
+            isDismantled = true
+            progressObservation?.invalidate()
+            progressObservation = nil
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            guard let url = navigationAction.request.url else { return nil }
+            let scheme = url.scheme?.lowercased() ?? ""
+            if Self.externalAppSchemes.contains(scheme) {
+                openExternalApp(url)
+                return nil
+            }
+            if Self.popupWebSchemes.contains(scheme),
+               navigationAction.targetFrame == nil || navigationAction.targetFrame?.isMainFrame == false {
+                webView.load(navigationAction.request)
+            }
+            return nil
+        }
+
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isDismantled else { return }
+                self.onError(nil)
+                self.onLoadingChanged(true)
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isDismantled else { return }
+                self.onProgressChanged(1.0)
+                self.onLoadingChanged(false)
+            }
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isDismantled else { return }
+                self.onLoadingChanged(false)
+                self.onError("支付页面连接已中断，请点击重试或返回复制链接在微信打开。")
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            handleNavigationFailure(webView: webView, error: error)
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            handleNavigationFailure(webView: webView, error: error)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
             guard let url = navigationAction.request.url else {
                 decisionHandler(.cancel)
                 return
             }
             let scheme = url.scheme?.lowercased() ?? ""
-            if ["weixin", "weixinulapi", "alipay", "alipays"].contains(scheme) {
-                UIApplication.shared.open(url) { [weak self] success in
-                    if !success {
-                        DispatchQueue.main.async {
-                            self?.onOpenAppFailed("无法拉起微信或支付宝，请确认手机已安装对应 App。")
-                        }
-                    }
-                }
+            if Self.externalAppSchemes.contains(scheme) {
+                openExternalApp(url)
                 decisionHandler(.cancel)
                 return
             }
-            if ["http", "https", "about"].contains(scheme) {
+            if Self.allowedWebSchemes.contains(scheme) {
                 decisionHandler(.allow)
                 return
             }
             decisionHandler(.cancel)
+        }
+
+        private func openExternalApp(_ url: URL) {
+            UIApplication.shared.open(url) { [weak self] success in
+                if !success {
+                    DispatchQueue.main.async {
+                        guard let self, !self.isDismantled else { return }
+                        self.onError("无法拉起微信或支付宝，请确认已安装对应应用。")
+                    }
+                }
+            }
+        }
+
+        private func handleNavigationFailure(webView: WKWebView, error: Error) {
+            if shouldIgnoreNavigationError(error) {
+                if !webView.isLoading {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, !self.isDismantled else { return }
+                        self.onLoadingChanged(false)
+                    }
+                }
+                return
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isDismantled else { return }
+                self.onLoadingChanged(false)
+                self.onError("页面加载失败：\(error.localizedDescription)")
+            }
+        }
+
+        private func shouldIgnoreNavigationError(_ error: Error) -> Bool {
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+                return true
+            }
+            if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 {
+                return true
+            }
+            return false
         }
     }
 }

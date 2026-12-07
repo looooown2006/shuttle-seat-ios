@@ -32,14 +32,21 @@ final class BookingStore: ObservableObject {
             }
         }
     }
+    @Published var defaultSeatPreferences: [SeatPreference] {
+        didSet {
+            UserDefaults.standard.set(defaultSeatPreferences.map(\.rawValue), forKey: Self.defaultSeatPrefsKey)
+        }
+    }
 
     private static let bgKeepAlivePrefKey = "shuttle_seat_bg_keep_alive_enabled"
     private static let relayURLPrefKey = "shuttle_seat_payment_relay_url"
     private static let relaySecretKey = "relay:secret"
+    private static let defaultSeatPrefsKey = "shuttle_seat_default_preferences"
 
     let client: OfficialClient
     private let keychain: VaultStorage
     private let customStateDir: URL?
+    private let autoStartScheduler: Bool
     private let enableNotifications: Bool
     private let enableBackgroundAudio: Bool
     private let keepAlive = BackgroundKeepAlive()
@@ -51,10 +58,12 @@ final class BookingStore: ObservableObject {
     private var retryAfter: [String: Date] = [:]
     private var loginSeq: [AccountSlot: Int] = [:]
 
+    private var stateDirectoryURL: URL {
+        customStateDir ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+    }
+
     private var stateFileURL: URL {
-        let dir = customStateDir ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("shuttle-seat-state.json")
+        stateDirectoryURL.appendingPathComponent("shuttle-seat-state.json")
     }
 
     init(
@@ -68,6 +77,7 @@ final class BookingStore: ObservableObject {
         self.client = client
         self.keychain = vault
         self.customStateDir = stateDirectory
+        self.autoStartScheduler = autoStartScheduler
         self.enableNotifications = enableNotifications
         self.enableBackgroundAudio = enableBackgroundAudio
         if UserDefaults.standard.object(forKey: Self.bgKeepAlivePrefKey) == nil {
@@ -77,13 +87,17 @@ final class BookingStore: ObservableObject {
         }
         self.paymentRelayURL = UserDefaults.standard.string(forKey: Self.relayURLPrefKey) ?? ""
         self.paymentRelaySecret = vault.load(String.self, key: Self.relaySecretKey) ?? ""
+        self.defaultSeatPreferences = Self.loadDefaultSeatPreferences()
+        self.keepAlive.onRunningStateChanged = { [weak self] running in
+            self?.isBackgroundKeepAliveRunning = running
+        }
         loadState()
         recoverInterruptedTasks()
         if enableNotifications {
             requestNotificationPermission()
         }
         if autoStartScheduler {
-            startScheduler()
+            updateIdleTimer()
         }
     }
 
@@ -113,8 +127,9 @@ final class BookingStore: ObservableObject {
         accounts.removeAll { $0.slot == slot || $0.id == record.id }
         accounts.append(record)
         accounts.sort { $0.slot.rawValue < $1.slot.rawValue }
-        saveState()
-        setNotice("账号 \(slot.rawValue)（\(record.displayName)）登录成功")
+        if saveState() {
+            setNotice("账号 \(slot.rawValue)（\(record.displayName)）登录成功")
+        }
         return record
     }
 
@@ -132,12 +147,118 @@ final class BookingStore: ObservableObject {
 
     func logout(slot: AccountSlot) {
         loginSeq[slot] = (loginSeq[slot] ?? 0) + 1
+        keychain.delete(key: "session:official-\(slot.rawValue)")
         if let acc = account(for: slot) {
             keychain.delete(key: "session:\(acc.id)")
             accounts.removeAll { $0.id == acc.id }
-            saveState()
-            setNotice("账号 \(slot.rawValue) 已退出")
+            if saveState() {
+                setNotice("账号 \(slot.rawValue) 已退出")
+            }
         }
+    }
+
+    func resetDefaultSeatPreferences() {
+        defaultSeatPreferences = SeatPreference.defaultOrder
+    }
+
+    func hasActivePlan(forAccountId accountId: String) -> Bool {
+        plans.contains { ($0.status == .scheduled || $0.status == .running) && $0.accountIds.contains(accountId) }
+    }
+
+    func verifyAccountSession(slot: AccountSlot) async throws -> AccountRecord {
+        guard let existing = account(for: slot),
+              let sess = session(for: existing.id) else {
+            throw GatewayError("账号 \(slot.rawValue) 未登录")
+        }
+        let seq = loginSeq[slot] ?? 0
+        let live = try await client.fetchUserInfo(session: sess, slot: slot)
+        guard (loginSeq[slot] ?? 0) == seq,
+              let idx = accounts.firstIndex(where: { $0.id == existing.id && $0.slot == slot && $0.userNo == existing.userNo }) else {
+            if account(for: slot) != nil {
+                throw GatewayError("账号 \(slot.rawValue) 登录状态已变更，请重新验证")
+            }
+            throw GatewayError("账号 \(slot.rawValue) 未登录")
+        }
+        guard live.userNo == existing.userNo else {
+            throw GatewayError("会话对应账号已变更，请重新登录")
+        }
+        accounts[idx].displayName = live.displayName
+        accounts[idx].phone = live.phone
+        let updated = accounts[idx]
+        saveState()
+        return updated
+    }
+
+    func testPaymentRelay() async throws -> String {
+        let relay = paymentRelayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if relay.isEmpty {
+            return "未配置公网中转，当前使用本机交接"
+        }
+        try await client.testRemoteHandoffRelay(relayBaseURL: relay, secret: paymentRelaySecret)
+        return "公网支付中转连接正常"
+    }
+
+    private static func loadDefaultSeatPreferences() -> [SeatPreference] {
+        guard let rawValues = UserDefaults.standard.stringArray(forKey: defaultSeatPrefsKey) else {
+            return SeatPreference.defaultOrder
+        }
+        var seen = Set<SeatPreference>()
+        var result: [SeatPreference] = []
+        for raw in rawValues {
+            if let pref = SeatPreference(rawValue: raw), seen.insert(pref).inserted {
+                result.append(pref)
+            }
+        }
+        for pref in SeatPreference.defaultOrder where seen.insert(pref).inserted {
+            result.append(pref)
+        }
+        return result
+    }
+
+    private func isClearablePlan(_ plan: BookingPlan) -> Bool {
+        switch plan.status {
+        case .completed, .failed, .cancelled:
+            let linkedToUnknown = tasks.contains {
+                $0.planId == plan.id && ($0.status == .resultUnknown || $0.orders.contains { $0.status == .unknown })
+            }
+            return !linkedToUnknown
+        case .scheduled, .running:
+            return false
+        }
+    }
+
+    private static func isClearableTask(_ task: BookingTask) -> Bool {
+        switch task.status {
+        case .failed:
+            return !task.orders.contains { $0.status == .unknown || $0.status == .success }
+        case .running, .resultUnknown, .paymentPending, .partialPaymentPending:
+            return false
+        }
+    }
+
+    var hasClearableHistory: Bool {
+        plans.contains(where: isClearablePlan) || tasks.contains(where: Self.isClearableTask)
+    }
+
+    @discardableResult
+    func clearHistory() -> Int {
+        let removedPlanIds = Set(plans.filter(isClearablePlan).map(\.id))
+        let removedTasks = tasks.filter(Self.isClearableTask)
+        let totalRemoved = removedPlanIds.count + removedTasks.count
+        guard totalRemoved > 0 else { return 0 }
+
+        plans.removeAll { removedPlanIds.contains($0.id) }
+        for planId in removedPlanIds {
+            retryAfter.removeValue(forKey: planId)
+        }
+        for task in removedTasks {
+            for order in task.orders {
+                keychain.delete(key: "payment:\(order.id)")
+            }
+        }
+        tasks.removeAll(where: Self.isClearableTask)
+        saveState()
+        return totalRemoved
     }
 
     func createPlan(
@@ -151,6 +272,7 @@ final class BookingStore: ObservableObject {
         manualSeatB: SeatInfo?
     ) async throws {
         guard let accA = accounts.first(where: { $0.id == accountAId }),
+              !accA.userNo.isEmpty,
               let sessA = session(for: accA.id) else {
             throw GatewayError("请先登录账号 A")
         }
@@ -160,6 +282,7 @@ final class BookingStore: ObservableObject {
         if mode == .dual {
             guard let bId = accountBId, bId != accA.id,
                   let accB = accounts.first(where: { $0.id == bId }),
+                  !accB.userNo.isEmpty,
                   session(for: accB.id) != nil else {
                 throw GatewayError("双账号协同需要两个已登录的不同账号")
             }
@@ -225,17 +348,24 @@ final class BookingStore: ObservableObject {
 
         // Pre-validate booking window with official gateway before saving.
         _ = try await client.bookingStatus(session: sessA, plan: &plan)
+        for index in plan.accountIds.indices {
+            guard verifiedAccount(for: plan, at: index) != nil else {
+                throw GatewayError("账号登录状态已变更，请重新创建计划")
+            }
+        }
         if hasBlockingPlanOrUnknownTask(date: route.date, shiftId: route.shiftId, userNos: newUserSet, accountIds: Set(accountIds)) {
             throw GatewayError("该账号在当前日期和班次已有待执行计划或未核对的结果未知订单，请先核对后再试")
         }
         plans.insert(plan, at: 0)
-        saveState()
+        let saved = saveState()
         updateIdleTimer()
         scheduleOpeningReminder(for: plan)
-        if isBackgroundKeepAliveRunning {
-            setNotice("预约计划已保存（开放时间 \(BeijingTime.formatDateTime(plan.officialOpenAt))）；后台熄屏保活已开启，勿手动划掉 App 即可自动预约")
-        } else {
-            setNotice("预约计划已保存；请于 \(BeijingTime.formatDateTime(plan.officialOpenAt)) 前保持 App 在前台亮屏")
+        if saved {
+            if isBackgroundKeepAliveRunning {
+                setNotice("预约计划已保存（开放时间 \(BeijingTime.formatDateTime(plan.officialOpenAt))）；后台熄屏保活已开启，勿手动划掉 App 即可自动预约")
+            } else {
+                setNotice("预约计划已保存；请于 \(BeijingTime.formatDateTime(plan.officialOpenAt)) 前保持 App 在前台亮屏")
+            }
         }
         await tick()
     }
@@ -244,25 +374,33 @@ final class BookingStore: ObservableObject {
         guard let index = plans.firstIndex(where: { $0.id == planId && $0.status == .scheduled }) else { return }
         plans[index].status = .cancelled
         plans[index].updatedAt = Date()
+        retryAfter.removeValue(forKey: planId)
         if enableNotifications {
             UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["open-\(planId)"])
         }
-        saveState()
+        let saved = saveState()
         updateIdleTimer()
-        setNotice("预约计划已取消")
+        if saved {
+            setNotice("预约计划已取消")
+        }
     }
 
     func acknowledgeUnknownTask(_ taskId: String) {
-        guard let idx = tasks.firstIndex(where: { $0.id == taskId && $0.status == .resultUnknown }) else { return }
+        guard let idx = tasks.firstIndex(where: {
+            $0.id == taskId && ($0.status == .resultUnknown || $0.orders.contains { $0.status == .unknown })
+        }) else { return }
+        let now = Date()
         for j in tasks[idx].orders.indices where tasks[idx].orders[j].status == .unknown {
             tasks[idx].orders[j].status = .failed
             tasks[idx].orders[j].error = "用户已核对官方账号，解除重复下单锁定"
+            tasks[idx].orders[j].updatedAt = now
         }
         let successCount = tasks[idx].orders.filter { $0.status == .success }.count
         tasks[idx].status = successCount > 0 ? .partialPaymentPending : .failed
-        tasks[idx].updatedAt = Date()
-        saveState()
-        setNotice("已标记核对完成，现在可为该班次重新创建计划")
+        tasks[idx].updatedAt = now
+        if saveState() {
+            setNotice("已标记核对完成，现在可为该班次重新创建计划")
+        }
     }
 
     private func hasBlockingPlanOrUnknownTask(date: String, shiftId: String, userNos: Set<String>, accountIds: Set<String>) -> Bool {
@@ -276,9 +414,13 @@ final class BookingStore: ObservableObject {
             return true
         }
         return tasks.contains { task in
-            guard task.status == .resultUnknown || task.orders.contains(where: { $0.status == .unknown }),
-                  let relatedPlan = plans.first(where: { $0.id == task.planId }) else { return false }
-            return overlaps(relatedPlan)
+            guard task.status == .resultUnknown || task.orders.contains(where: { $0.status == .unknown }) else {
+                return false
+            }
+            if let relatedPlan = plans.first(where: { $0.id == task.planId }) {
+                return overlaps(relatedPlan)
+            }
+            return task.date == date && task.orders.contains { accountIds.contains($0.accountId) }
         }
     }
 
@@ -289,16 +431,23 @@ final class BookingStore: ObservableObject {
 
     // MARK: - Foreground Scheduler
 
-    private func startScheduler() {
-        schedulerTimer?.invalidate()
-        let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                await self?.tick()
+    private func syncSchedulerTimer() {
+        guard autoStartScheduler else { return }
+        let needsTimer = plans.contains { $0.status == .scheduled } || handoffKeepAliveUntil != nil
+        if needsTimer {
+            if schedulerTimer == nil {
+                let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        await self?.tick()
+                    }
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                schedulerTimer = timer
             }
+        } else {
+            schedulerTimer?.invalidate()
+            schedulerTimer = nil
         }
-        RunLoop.main.add(timer, forMode: .common)
-        schedulerTimer = timer
-        updateIdleTimer()
     }
 
     func issueWeChatHandoffURL(for handoff: PaymentHandoffData) async throws -> (url: URL, isPublic: Bool) {
@@ -308,14 +457,18 @@ final class BookingStore: ObservableObject {
             return (url, true)
         }
         let url = try await handoffServer.issueURL(for: handoff)
-        handoffKeepAliveUntil = Date().addingTimeInterval(3 * 60)
+        handoffKeepAliveUntil = Date().addingTimeInterval(10 * 60)
         updateIdleTimer()
         return (url, false)
     }
 
     func updateIdleTimer() {
+        let now = Date()
+        if let until = handoffKeepAliveUntil, until <= now {
+            handoffKeepAliveUntil = nil
+        }
         let hasActivePlan = plans.contains { $0.status == .scheduled || $0.status == .running }
-        let hasActiveHandoff = handoffKeepAliveUntil.map { $0 > Date() } ?? false
+        let hasActiveHandoff = handoffKeepAliveUntil != nil
         UIApplication.shared.isIdleTimerDisabled = hasActivePlan
         isKeepingAwake = hasActivePlan
         if enableBackgroundAudio && ((backgroundKeepAliveEnabled && hasActivePlan) || hasActiveHandoff) {
@@ -324,6 +477,7 @@ final class BookingStore: ObservableObject {
             keepAlive.stop()
         }
         isBackgroundKeepAliveRunning = keepAlive.isRunning
+        syncSchedulerTimer()
     }
 
     func handleBecomeActive() {
@@ -332,14 +486,18 @@ final class BookingStore: ObservableObject {
     }
 
     func tick() async {
-        if let until = handoffKeepAliveUntil, until <= Date() {
+        let hasScheduled = plans.contains { $0.status == .scheduled }
+        if handoffKeepAliveUntil == nil && !hasScheduled {
+            return
+        }
+        let now = Date()
+        if let until = handoffKeepAliveUntil, until <= now {
             handoffKeepAliveUntil = nil
             updateIdleTimer()
         }
-        guard !tickRunning else { return }
+        guard hasScheduled, !tickRunning else { return }
         tickRunning = true
         defer { tickRunning = false }
-        let now = Date()
         let duePlans = plans.filter {
             $0.status == .scheduled
                 && $0.preflightAt <= now
@@ -362,7 +520,8 @@ final class BookingStore: ObservableObject {
         guard let planIndex = plans.firstIndex(where: { $0.id == planId && $0.status == .scheduled }) else { return }
         var plan = plans[planIndex]
         let retryDeadline = plan.officialOpenAt.addingTimeInterval(20 * 60)
-        guard let (_, firstSession) = verifiedAccount(for: plan, at: 0) else {
+        guard let (_, firstSession) = verifiedAccount(for: plan, at: 0),
+              plan.accountIds.indices.allSatisfy({ verifiedAccount(for: plan, at: $0) != nil }) else {
             markPlanFailed(planId, error: "原绑定账号已退出、已切换或为旧版未绑定计划，请重新创建计划")
             return
         }
@@ -375,14 +534,16 @@ final class BookingStore: ObservableObject {
                 updatePlanField(planId) { $0.canMendCode = plan.canMendCode }
             }
             if status == .waiting {
-                if Date() >= retryDeadline {
+                let now = Date()
+                if now >= retryDeadline {
                     let message = "已超过发车时间，官方仍未开放该班次预约"
                     markPlanFailed(planId, error: message)
                     sendLocalNotification(title: "班车预约未提交", body: message)
                     return
                 }
-                let delay: TimeInterval = Date() >= plan.officialOpenAt ? 0.25 : 1.0
-                retryAfter[planId] = Date().addingTimeInterval(delay)
+                let remaining = plan.officialOpenAt.timeIntervalSince(now)
+                let delay: TimeInterval = remaining <= 0 ? 0.25 : min(1.0, remaining)
+                retryAfter[planId] = now.addingTimeInterval(delay)
                 return
             }
             retryAfter.removeValue(forKey: planId)
@@ -411,6 +572,7 @@ final class BookingStore: ObservableObject {
                 startSiteId: plan.startSiteId,
                 endSiteId: plan.endSiteId
             )
+            guard plans.contains(where: { $0.id == planId && $0.status == .scheduled }) else { return }
             let initialSelected = Array(SeatRanking.rankSeats(seats: seats, plan: plan).prefix(plan.accountIds.count))
             guard initialSelected.count == plan.accountIds.count,
                   initialSelected.allSatisfy(\.available),
@@ -420,6 +582,7 @@ final class BookingStore: ObservableObject {
 
             var preparedList: [PreparedBooking] = []
             for index in plan.accountIds.indices {
+                guard plans.contains(where: { $0.id == planId && $0.status == .scheduled }) else { return }
                 guard let (acc, sess) = verifiedAccount(for: plan, at: index) else {
                     throw GatewayError("原绑定账号已退出或已更换，未提交预约")
                 }
@@ -438,6 +601,7 @@ final class BookingStore: ObservableObject {
             guard let liveIdx = plans.firstIndex(where: { $0.id == planId && $0.status == .scheduled }) else { return }
             plans[liveIdx].status = .running
             plans[liveIdx].updatedAt = Date()
+            retryAfter.removeValue(forKey: planId)
 
             var task = BookingTask(
                 id: "task_\(UUID().uuidString.prefix(12).lowercased())",
@@ -459,11 +623,11 @@ final class BookingStore: ObservableObject {
             saveState()
 
             var cachedSeats = seats
-            var didRefreshOnConflict = false
             var usedSeqs = Set<Int>()
             var lastError: Error?
 
             for (index, accountId) in plan.accountIds.enumerated() {
+                var didRefreshOnConflict = false
                 guard let (acc, sess) = verifiedAccount(for: plan, at: index) else {
                     lastError = GatewayError("原绑定账号已退出或已更换")
                     continue
@@ -556,12 +720,13 @@ final class BookingStore: ObservableObject {
                         orderRecord.paymentError = result.paymentError
                         if let handoff = result.paymentHandoff {
                             let validUrl = OfficialClient.isTrustedPaymentURL(handoff.paymentUrl)
+                            let validRequiredForm = !OfficialClient.paymentNeedsGatewayFields(handoff.paymentUrl) || handoff.formData != nil
                             let validForm = handoff.formData.map {
                                 !$0.partnerid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                     && !$0.jsonData.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                     && !$0.sign.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             } ?? true
-                            if !validUrl || !validForm {
+                            if !validUrl || !validRequiredForm || !validForm {
                                 orderRecord.paymentError = "官方返回的支付表单数据不完整，请前往官方账号核对支付"
                             } else {
                                 do {
@@ -582,11 +747,15 @@ final class BookingStore: ObservableObject {
                             conflictRetries += 1
                             blocked.insert(seat.seq)
                             usedSeqs.insert(seat.seq)
+                            orderRecord.status = .preparing
+                            orderRecord.updatedAt = Date()
+                            replaceOrder(in: &task, order: orderRecord)
+                            updateTask(task)
                             var nextSeat = SeatRanking.rankSeats(seats: cachedSeats, plan: plan, blockedSeqs: blocked).first
                             if (conflictRetries >= 2 || nextSeat == nil) && !didRefreshOnConflict {
                                 didRefreshOnConflict = true
                                 if let refreshed = try? await client.fetchSeats(
-                                    session: sess,
+                                    session: liveSess,
                                     vehicleId: plan.vehicleId,
                                     shiftId: plan.shiftId,
                                     shiftDirection: plan.shiftDirection,
@@ -640,14 +809,27 @@ final class BookingStore: ObservableObject {
                 plans[pIdx].error = hasUnknown ? (lastError?.localizedDescription ?? "部分或全部订单结果未知，请前往官方账号核对") : lastError?.localizedDescription
                 plans[pIdx].updatedAt = Date()
             }
-            saveState()
+            let saved = saveState()
+            let saveSuffix = saved ? "" : "（本地状态保存失败）"
 
-            if successCount > 0 {
+            if hasUnknown && successCount > 0 {
                 let seatsDesc = task.orders.filter { $0.status == .success }.map { "\($0.slot.rawValue):\($0.seat.label)" }.joined(separator: " / ")
-                setNotice("预约成功（\(seatsDesc)），请前往“计划与订单”手动付款")
+                setNotice("部分预约成功（\(seatsDesc)），另有订单结果未知，请前往官方账号核对并完成付款\(saveSuffix)", error: true)
+                sendLocalNotification(title: "班车预约需核对", body: "\(plan.routeLabel)（\(seatsDesc)）部分成功，另有订单结果未知，请核对官方账号。")
+            } else if hasUnknown {
+                let msg = lastError?.localizedDescription ?? "请前往官方账号核对是否已下单"
+                setNotice("预约结果未知：\(msg)\(saveSuffix)", error: true)
+                sendLocalNotification(title: "班车预约结果未知", body: msg)
+            } else if successCount > 0 && successCount < plan.accountIds.count {
+                let seatsDesc = task.orders.filter { $0.status == .success }.map { "\($0.slot.rawValue):\($0.seat.label)" }.joined(separator: " / ")
+                setNotice("部分预约成功（\(seatsDesc)），请前往“计划与订单”手动付款并查看失败原因\(saveSuffix)", error: !saved)
+                sendLocalNotification(title: "班车部分预约成功", body: "\(plan.routeLabel)（\(seatsDesc)），请打开 App 完成支付并查看另一账号结果。")
+            } else if successCount > 0 {
+                let seatsDesc = task.orders.filter { $0.status == .success }.map { "\($0.slot.rawValue):\($0.seat.label)" }.joined(separator: " / ")
+                setNotice("预约成功（\(seatsDesc)），请前往“计划与订单”手动付款\(saveSuffix)", error: !saved)
                 sendLocalNotification(title: "班车预约成功！", body: "\(plan.routeLabel)（\(seatsDesc)），请立即打开 App 完成支付。")
             } else {
-                setNotice("预约失败：\(lastError?.localizedDescription ?? "未知错误")", error: true)
+                setNotice("预约失败：\(lastError?.localizedDescription ?? "未知错误")\(saveSuffix)", error: true)
                 sendLocalNotification(title: "班车预约失败", body: lastError?.localizedDescription ?? "请检查订单详情")
             }
         } catch {
@@ -685,6 +867,10 @@ final class BookingStore: ObservableObject {
     }
 
     private func markPlanFailed(_ planId: String, error: String) {
+        retryAfter.removeValue(forKey: planId)
+        if enableNotifications {
+            UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["open-\(planId)"])
+        }
         updatePlanField(planId) {
             $0.status = .failed
             $0.error = error
@@ -695,29 +881,42 @@ final class BookingStore: ObservableObject {
 
     func recoverInterruptedTasks() {
         var changed = false
+        let now = Date()
         for i in tasks.indices where tasks[i].status == .running {
             for j in tasks[i].orders.indices {
                 if tasks[i].orders[j].status == .submitting {
                     tasks[i].orders[j].status = .unknown
                     tasks[i].orders[j].error = "App 中断重启，请前往官方账号核对是否已下单"
+                    tasks[i].orders[j].updatedAt = now
                 } else if tasks[i].orders[j].status == .preparing {
                     tasks[i].orders[j].status = .failed
                     tasks[i].orders[j].error = "App 中断重启，预约尚未提交"
+                    tasks[i].orders[j].updatedAt = now
                 }
             }
             let hasUnknown = tasks[i].orders.contains { $0.status == .unknown }
             let successCount = tasks[i].orders.filter { $0.status == .success }.count
-            let expectedCount = plans.first(where: { $0.id == tasks[i].planId })?.accountIds.count ?? max(tasks[i].orders.count, 1)
+            let fallbackExpected = tasks[i].mode == .dual ? 2 : 1
+            let expectedCount = plans.first(where: { $0.id == tasks[i].planId })?.accountIds.count ?? max(tasks[i].orders.count, fallbackExpected)
             if hasUnknown {
                 tasks[i].status = .resultUnknown
+                if tasks[i].error == nil {
+                    tasks[i].error = "App 中断重启，请前往官方账号核对是否已下单"
+                }
             } else if successCount == 0 {
                 tasks[i].status = .failed
+                if tasks[i].error == nil {
+                    tasks[i].error = "App 中断重启，预约未完成"
+                }
             } else if successCount < expectedCount {
                 tasks[i].status = .partialPaymentPending
+                if tasks[i].error == nil {
+                    tasks[i].error = "App 中断重启，部分订单未完成"
+                }
             } else {
                 tasks[i].status = .paymentPending
             }
-            tasks[i].updatedAt = Date()
+            tasks[i].updatedAt = now
             changed = true
         }
         for i in plans.indices where plans[i].status == .running {
@@ -728,31 +927,40 @@ final class BookingStore: ObservableObject {
                 plans[i].status = .failed
                 plans[i].error = "App 中断重启，预约未完成"
             }
-            plans[i].updatedAt = Date()
+            plans[i].updatedAt = now
             changed = true
         }
         if changed { saveState() }
     }
 
     private func loadState() {
-        guard let data = try? Data(contentsOf: stateFileURL),
-              let decoded = try? JSONDecoder().decode(PersistedState.self, from: data) else { return }
+        let url = stateFileURL
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(PersistedState.self, from: data) else {
+            setNotice("本地记录读取失败，已使用空状态", error: true)
+            return
+        }
         accounts = decoded.accounts
         plans = decoded.plans
         tasks = decoded.tasks
     }
 
-    private func saveState() {
+    @discardableResult
+    private func saveState() -> Bool {
         let state = PersistedState(accounts: accounts, plans: plans, tasks: tasks)
         do {
-            let data = try JSONEncoder().encode(state)
-            try data.write(to: stateFileURL, options: .atomic)
+            try FileManager.default.createDirectory(at: stateDirectoryURL, withIntermediateDirectories: true)
             var url = stateFileURL
+            let data = try JSONEncoder().encode(state)
+            try data.write(to: url, options: .atomic)
             var resourceValues = URLResourceValues()
             resourceValues.isExcludedFromBackup = true
             try? url.setResourceValues(resourceValues)
+            return true
         } catch {
             setNotice("本地状态保存失败：\(error.localizedDescription)", error: true)
+            return false
         }
     }
 
@@ -763,15 +971,15 @@ final class BookingStore: ObservableObject {
     private func scheduleOpeningReminder(for plan: BookingPlan) {
         guard enableNotifications else { return }
         let remindAt = plan.officialOpenAt.addingTimeInterval(-180)
-        guard remindAt > Date() else { return }
+        let interval = remindAt.timeIntervalSinceNow
+        guard interval >= 1 else { return }
         let content = UNMutableNotificationContent()
         content.title = "班车即将开放预约"
         content.body = isBackgroundKeepAliveRunning
             ? "\(plan.routeLabel) 将于 \(BeijingTime.formatDateTime(plan.officialOpenAt)) 开放，后台保活运行中，即将自动预约（请勿划掉 App）。"
             : "\(plan.routeLabel) 将于 \(BeijingTime.formatDateTime(plan.officialOpenAt)) 开放，请立即打开 App 保持亮屏等待。"
         content.sound = .default
-        let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: remindAt)
-        let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: interval, repeats: false)
         let request = UNNotificationRequest(identifier: "open-\(plan.id)", content: content, trigger: trigger)
         UNUserNotificationCenter.current().add(request)
     }

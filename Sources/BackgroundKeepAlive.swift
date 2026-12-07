@@ -3,64 +3,146 @@ import Foundation
 
 @MainActor
 final class BackgroundKeepAlive {
+    private static let silentWavData = makeSilentWavData()
+
     private var player: AVAudioPlayer?
     private var observers: [NSObjectProtocol] = []
-    private(set) var isRunning = false
+    private var retryTask: Task<Void, Never>?
+    private var sessionActive = false
+    private var isDesiredRunning = false
+    private var generation: Int = 0
+    var onRunningStateChanged: (@MainActor (Bool) -> Void)?
+    private(set) var isRunning = false {
+        didSet {
+            if oldValue != isRunning {
+                onRunningStateChanged?(isRunning)
+            }
+        }
+    }
+
+    deinit {
+        retryTask?.cancel()
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        player?.stop()
+        if sessionActive {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
 
     func start() {
-        if isRunning {
-            if player?.isPlaying != true {
-                try? AVAudioSession.sharedInstance().setActive(true)
-                if player?.play() != true {
-                    stop()
-                }
-            }
+        isDesiredRunning = true
+        if observers.isEmpty {
+            generation &+= 1
+            observeSessionEvents(generation: generation)
+        }
+        if isRunning && player?.isPlaying == true {
             return
         }
+        retryTask?.cancel()
+        retryTask = nil
+        if !activateAndPlay(recreatePlayer: player == nil) {
+            scheduleRetry()
+        }
+    }
+
+    func stop() {
+        isDesiredRunning = false
+        generation &+= 1
+        retryTask?.cancel()
+        retryTask = nil
+        removeObservers()
+        player?.stop()
+        player = nil
+        isRunning = false
+        if sessionActive {
+            sessionActive = false
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
+    private func removeObservers() {
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        observers.removeAll()
+    }
+
+    private func activateAndPlay(recreatePlayer: Bool) -> Bool {
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
-            let p = try AVAudioPlayer(data: Self.makeSilentWavData(), fileTypeHint: AVFileType.wav.rawValue)
+            sessionActive = true
+            if !recreatePlayer, let existing = player {
+                if existing.isPlaying || existing.play() {
+                    isRunning = true
+                    return true
+                }
+            }
+            player?.stop()
+            player = nil
+            let p = try AVAudioPlayer(data: Self.silentWavData, fileTypeHint: AVFileType.wav.rawValue)
             p.numberOfLoops = -1
             // PCM samples are all zeros (silent); non-zero gain avoids iOS treating stream as muted.
             p.volume = 0.01
             p.prepareToPlay()
             guard p.play() else {
-                stop()
-                return
+                p.stop()
+                isRunning = false
+                return false
             }
             player = p
             isRunning = true
-            observeSessionEvents()
+            return true
         } catch {
-            stop()
+            player?.stop()
+            player = nil
+            isRunning = false
+            return false
         }
     }
 
-    func stop() {
-        for observer in observers {
-            NotificationCenter.default.removeObserver(observer)
+    private func scheduleRetry() {
+        guard isDesiredRunning else { return }
+        retryTask?.cancel()
+        let expectedGeneration = generation
+        retryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard let self, !Task.isCancelled,
+                  self.isDesiredRunning,
+                  self.generation == expectedGeneration,
+                  self.player?.isPlaying != true else { return }
+            _ = self.activateAndPlay(recreatePlayer: true)
         }
-        observers.removeAll()
+    }
+
+    private func resumeIfRunning(expectedGeneration: Int) {
+        guard isDesiredRunning, generation == expectedGeneration else { return }
+        retryTask?.cancel()
+        retryTask = nil
+        if !activateAndPlay(recreatePlayer: false) {
+            scheduleRetry()
+        }
+    }
+
+    private func handleMediaServicesReset(expectedGeneration: Int) {
+        guard isDesiredRunning, generation == expectedGeneration else { return }
+        // Media daemon was reset by iOS; drop invalidated player without deactivating reset session.
+        retryTask?.cancel()
+        retryTask = nil
         player?.stop()
         player = nil
-        if isRunning {
-            isRunning = false
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        sessionActive = false
+        isRunning = false
+        if !activateAndPlay(recreatePlayer: true) {
+            scheduleRetry()
         }
     }
 
-    private func resumeIfRunning() {
-        guard isRunning else { return }
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-        try? session.setActive(true)
-        player?.play()
-    }
-
-    private func observeSessionEvents() {
-        guard observers.isEmpty else { return }
+    private func observeSessionEvents(generation expectedGeneration: Int) {
+        removeObservers()
         let center = NotificationCenter.default
         let session = AVAudioSession.sharedInstance()
 
@@ -71,10 +153,17 @@ final class BackgroundKeepAlive {
         ) { [weak self] notification in
             guard let info = notification.userInfo,
                   let typeValue = info[AVAudioSessionInterruptionTypeKey] as? UInt,
-                  let type = AVAudioSession.InterruptionType(rawValue: typeValue),
-                  type == .ended else { return }
+                  let type = AVAudioSession.InterruptionType(rawValue: typeValue) else { return }
             Task { @MainActor [weak self] in
-                self?.resumeIfRunning()
+                guard let self, self.generation == expectedGeneration else { return }
+                switch type {
+                case .began:
+                    self.isRunning = false
+                case .ended:
+                    self.resumeIfRunning(expectedGeneration: expectedGeneration)
+                @unknown default:
+                    break
+                }
             }
         }
 
@@ -84,16 +173,27 @@ final class BackgroundKeepAlive {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.isRunning, self.player?.isPlaying != true else { return }
-                self.resumeIfRunning()
+                guard let self, self.generation == expectedGeneration, self.isDesiredRunning,
+                      self.player?.isPlaying != true else { return }
+                self.resumeIfRunning(expectedGeneration: expectedGeneration)
             }
         }
 
-        observers = [interruption, routeChange]
+        let mediaReset = center.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleMediaServicesReset(expectedGeneration: expectedGeneration)
+            }
+        }
+
+        observers = [interruption, routeChange, mediaReset]
     }
 
     /// Generates a 1-second 8kHz 16-bit mono silent PCM WAV in memory (no bundled audio file needed).
-    private static func makeSilentWavData() -> Data {
+    private nonisolated static func makeSilentWavData() -> Data {
         let sampleRate: UInt32 = 8000
         let channels: UInt16 = 1
         let bitsPerSample: UInt16 = 16

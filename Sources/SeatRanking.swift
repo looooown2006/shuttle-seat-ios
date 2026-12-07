@@ -16,7 +16,7 @@ enum SeatRanking {
     static func rankSeats(seats: [SeatInfo], plan: BookingPlan, blockedSeqs: Set<Int> = []) -> [SeatInfo] {
         if plan.seatMode == .manual {
             return plan.manualSeats.compactMap { choice in
-                seats.first { $0.seq == choice.seq }
+                seats.first { $0.seq == choice.seq && !blockedSeqs.contains($0.seq) }
             }
         }
 
@@ -46,7 +46,7 @@ enum SeatRanking {
             case .random:
                 candidates.shuffle()
             default:
-                candidates.sort { ($0.row, $0.seq) < ($1.row, $1.seq) }
+                candidates.sort { ($0.effectiveStory, $0.row, $0.seq) < ($1.effectiveStory, $1.row, $1.seq) }
             }
             for var seat in candidates {
                 used.insert(seat.seq)

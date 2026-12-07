@@ -33,6 +33,11 @@ final class KeychainStore: VaultStorage {
         attributes[kSecValueData as String] = data
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         let addStatus = SecItemAdd(attributes as CFDictionary, nil)
+        if addStatus == errSecDuplicateItem {
+            let retryStatus = SecItemUpdate(query as CFDictionary, updateFields as CFDictionary)
+            if retryStatus == errSecSuccess { return }
+            throw NSError(domain: "KeychainStore", code: Int(retryStatus), userInfo: [NSLocalizedDescriptionKey: "Keychain 更新失败 (\(retryStatus))"])
+        }
         guard addStatus == errSecSuccess else {
             throw NSError(domain: "KeychainStore", code: Int(addStatus), userInfo: [NSLocalizedDescriptionKey: "Keychain 保存失败 (\(addStatus))"])
         }
