@@ -112,366 +112,11 @@ struct BookingView: View {
                 }
 
                 if store.accounts.isEmpty {
-                    Section {
-                        HStack(spacing: 12) {
-                            Image(systemName: "person.crop.circle.badge.exclamationmark")
-                                .font(.title2)
-                                .foregroundStyle(AppTheme.accent)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("尚未登录账号")
-                                    .font(.subheadline.weight(.semibold))
-                                Text("登录后可查询班次并保存预约计划")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer(minLength: 0)
-                            Button("去登录") {
-                                loginSlot = .A
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(AppTheme.accent)
-                        }
-                        .padding(.vertical, 4)
-                    }
+                    loginPromptSection
                 }
 
-                Section("班次与账号") {
-                    Picker("预约模式", selection: $bookingMode) {
-                        ForEach(BookingMode.allCases, id: \.self) { Text($0.title).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    .onChange(of: bookingMode) { newMode in
-                        saveFeedback = ""
-                        if newMode == .dual {
-                            syncAccountSelection()
-                        } else {
-                            seatTargetSlot = .A
-                            manualSeatB = nil
-                        }
-                    }
-
-                    DatePicker("乘车日期", selection: $date, displayedComponents: .date)
-                        .environment(\.calendar, Self.beijingCalendar)
-                        .environment(\.timeZone, BeijingTime.timeZone)
-                        .onChange(of: date) { _ in
-                            syncAccountSelection()
-                            routeRequestSeq += 1
-                            seatRequestSeq += 1
-                            lastLoadedRoadSite = ""
-                            selectedRoadSite = ""
-                            routes = []
-                            selectedRouteId = ""
-                            seats = []
-                            manualSeatA = nil
-                            manualSeatB = nil
-                            saveFeedback = ""
-                            if !selectedAccountAId.isEmpty {
-                                scheduleRouteRefresh()
-                            }
-                        }
-
-                    if !store.accounts.isEmpty {
-                        Picker("账号 A", selection: safeAccountABinding) {
-                            ForEach(store.accounts) { acc in
-                                Text("账号 \(acc.slot.rawValue) · \(acc.displayName)").tag(acc.id)
-                            }
-                        }
-                        .onChange(of: selectedAccountAId) { newValue in
-                            saveFeedback = ""
-                            if selectedAccountBId == newValue {
-                                selectedAccountBId = store.accounts.first(where: { $0.id != newValue })?.id ?? ""
-                                if bookingMode == .dual {
-                                    let prevA = manualSeatA
-                                    manualSeatA = manualSeatB
-                                    manualSeatB = prevA
-                                }
-                            }
-                            if routes.isEmpty && !newValue.isEmpty {
-                                triggerInitialRouteLoadIfNeeded()
-                            }
-                        }
-
-                        if bookingMode == .dual {
-                            Picker("账号 B", selection: safeAccountBBinding) {
-                                Text("请选择账号 B").tag("")
-                                ForEach(store.accounts.filter { $0.id != selectedAccountAId }) { acc in
-                                    Text("账号 \(acc.slot.rawValue) · \(acc.displayName)").tag(acc.id)
-                                }
-                            }
-
-                            if let warning = dualAccountReadinessWarning {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "exclamationmark.triangle.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(AppTheme.warning)
-                                    Text(warning)
-                                        .font(.caption)
-                                        .foregroundStyle(AppTheme.warning)
-                                    Spacer(minLength: 0)
-                                    if store.accounts.count < 2 {
-                                        Button("登录 \(missingAccountSlot.rawValue)") {
-                                            loginSlot = missingAccountSlot
-                                        }
-                                        .font(.caption.weight(.semibold))
-                                        .buttonStyle(.borderless)
-                                    } else {
-                                        Button("去设置") {
-                                            selectedTab = .settings
-                                        }
-                                        .font(.caption.weight(.semibold))
-                                        .buttonStyle(.borderless)
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    Button {
-                        scheduleRouteRefresh()
-                    } label: {
-                        HStack {
-                            Label("刷新班次", systemImage: "arrow.clockwise")
-                            Spacer()
-                            if isLoadingRoutes {
-                                ProgressView()
-                            }
-                        }
-                    }
-                    .disabled(isLoadingRoutes || isSavingPlan || store.accounts.isEmpty)
-
-                    if !startSites.isEmpty {
-                        Picker("起点", selection: $selectedStartSite) {
-                            ForEach(startSites, id: \.self) { Text($0).tag($0) }
-                        }
-                        .onChange(of: selectedStartSite) { newValue in
-                            guard newValue != lastLoadedStartSite else { return }
-                            lastLoadedStartSite = newValue
-                            lastLoadedRoadSite = ""
-                            selectedRoadSite = ""
-                            clearDisplayedRoutesAndSeats()
-                            scheduleRouteRefresh()
-                        }
-                    }
-
-                    if !departureTimes.isEmpty {
-                        Picker("发车时间", selection: $selectedDepartTime) {
-                            ForEach(departureTimes, id: \.self) { Text($0).tag($0) }
-                        }
-                        .onChange(of: selectedDepartTime) { newValue in
-                            guard newValue != lastLoadedDepartTime else { return }
-                            lastLoadedDepartTime = newValue
-                            lastLoadedRoadSite = ""
-                            selectedRoadSite = ""
-                            clearDisplayedRoutesAndSeats()
-                            scheduleRouteRefresh()
-                        }
-                    }
-
-                    if !roadSites.isEmpty {
-                        Picker("途经/终点", selection: $selectedRoadSite) {
-                            Text("全部").tag("")
-                            ForEach(roadSites, id: \.self) { Text($0).tag($0) }
-                        }
-                        .onChange(of: selectedRoadSite) { newValue in
-                            guard newValue != lastLoadedRoadSite else { return }
-                            lastLoadedRoadSite = newValue
-                            clearDisplayedRoutesAndSeats()
-                            scheduleRouteRefresh()
-                        }
-                    }
-
-                    if !routes.isEmpty {
-                        Picker("班次", selection: $selectedRouteId) {
-                            ForEach(routes) { route in
-                                Text("\(route.label) · \(route.depart) · \(route.statusText)").tag(route.id)
-                            }
-                        }
-                        .onChange(of: selectedRouteId) { newRouteId in
-                            seatRequestSeq += 1
-                            seats = []
-                            manualSeatA = nil
-                            manualSeatB = nil
-                            saveFeedback = ""
-                            if seatMode == .manual && !newRouteId.isEmpty {
-                                scheduleSeatRefresh()
-                            }
-                        }
-
-                        if let route = selectedRoute {
-                            HStack(spacing: 8) {
-                                Text("余座 \(route.availableCount)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                if let openAt = route.officialOpenAt {
-                                    Text("·")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    Text("开放时间 \(BeijingTime.formatDateTime(openAt))")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer(minLength: 0)
-                            }
-                        }
-                    }
-                }
-
-                Section("选座方式") {
-                    Picker("选座方式", selection: $seatMode) {
-                        ForEach(SeatSelectionMode.allCases, id: \.self) { Text($0.title).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    .onChange(of: seatMode) { newMode in
-                        saveFeedback = ""
-                        if newMode != .auto && editMode.isEditing {
-                            editMode = .inactive
-                        }
-                        if newMode == .manual && selectedRoute != nil && seats.isEmpty {
-                            scheduleSeatRefresh()
-                        }
-                    }
-
-                    if seatMode == .auto {
-                        Text("按顺序优先选座，点右上角「编辑」可拖动排序")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-
-                        ForEach(store.defaultSeatPreferences) { pref in
-                            let rank = (store.defaultSeatPreferences.firstIndex(of: pref) ?? 0) + 1
-                            HStack(spacing: 10) {
-                                Text("\(rank)")
-                                    .font(.caption2.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(AppTheme.accent)
-                                    .frame(width: 20, height: 20)
-                                    .background(
-                                        AppTheme.accent.opacity(0.14),
-                                        in: RoundedRectangle(cornerRadius: AppTheme.badgeRadius, style: .continuous)
-                                    )
-                                Text(pref.label)
-                                    .font(.subheadline)
-                                Spacer()
-                                if !editMode.isEditing {
-                                    Image(systemName: "line.3.horizontal")
-                                        .font(.caption)
-                                        .foregroundStyle(.tertiary)
-                                }
-                            }
-                        }
-                        .deleteDisabled(true)
-                        .onMove { indices, newOffset in
-                            store.defaultSeatPreferences.move(fromOffsets: indices, toOffset: newOffset)
-                        }
-                    } else {
-                        Button {
-                            scheduleSeatRefresh()
-                        } label: {
-                            HStack {
-                                Label("刷新座位", systemImage: "arrow.clockwise")
-                                Spacer()
-                                if isLoadingSeats {
-                                    ProgressView()
-                                }
-                            }
-                        }
-                        .disabled(isLoading || selectedRoute == nil)
-
-                        if bookingMode == .dual {
-                            Picker("选座账号", selection: $seatTargetSlot) {
-                                Text("账号 A：\(manualSeatA?.label ?? "未选")").tag(AccountSlot.A)
-                                Text("账号 B：\(manualSeatB?.label ?? "未选")").tag(AccountSlot.B)
-                            }
-                            .pickerStyle(.segmented)
-                        }
-
-                        if selectedRoute == nil {
-                            EmptyStateRow(
-                                icon: "bus",
-                                title: "请先选择班次",
-                                subtitle: "选定班次后自动加载实时座位"
-                            )
-                        } else if !seats.isEmpty {
-                            SeatMapGrid(
-                                seats: seats,
-                                seatA: manualSeatA,
-                                seatB: manualSeatB,
-                                activeTarget: bookingMode == .dual ? seatTargetSlot : .A,
-                                onTap: { seat in
-                                    guard seat.available else { return }
-                                    saveFeedback = ""
-                                    if bookingMode == .dual && seatTargetSlot == .B {
-                                        if manualSeatA?.seq == seat.seq { return }
-                                        manualSeatB = manualSeatB?.seq == seat.seq ? nil : seat
-                                    } else {
-                                        if bookingMode == .dual && manualSeatB?.seq == seat.seq { return }
-                                        manualSeatA = manualSeatA?.seq == seat.seq ? nil : seat
-                                    }
-                                }
-                            )
-
-                            HStack(spacing: 12) {
-                                HStack(spacing: 6) {
-                                    SlotAvatar(slot: .A, active: manualSeatA != nil)
-                                    Text(manualSeatA?.label ?? "未选")
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(manualSeatA == nil ? .secondary : .primary)
-                                }
-                                if bookingMode == .dual {
-                                    HStack(spacing: 6) {
-                                        SlotAvatar(slot: .B, active: manualSeatB != nil)
-                                        Text(manualSeatB?.label ?? "未选")
-                                            .font(.caption.weight(.medium))
-                                            .foregroundStyle(manualSeatB == nil ? .secondary : .primary)
-                                    }
-                                }
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.top, 2)
-                        } else if isLoadingSeats {
-                            HStack(spacing: 10) {
-                                ProgressView()
-                                Text("正在加载座位…")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(.vertical, 6)
-                        } else {
-                            EmptyStateRow(
-                                icon: "square.grid.2x2",
-                                title: "暂无座位数据",
-                                subtitle: "点击「刷新座位」重新获取"
-                            )
-                        }
-                    }
-
-                    Button {
-                        Task { @MainActor in await savePlan() }
-                    } label: {
-                        PrimaryActionButtonLabel(
-                            title: isSavingPlan ? "正在保存…" : "保存预约计划",
-                            icon: "checkmark.circle",
-                            isLoading: isSavingPlan
-                        )
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(AppTheme.accent)
-                    .disabled(isLoading || selectedRoute == nil)
-
-                    if !saveFeedback.isEmpty {
-                        NoticeBanner(
-                            message: saveFeedback,
-                            isError: saveFeedbackIsError,
-                            actionTitle: saveFeedbackIsError ? nil : "去查看",
-                            action: saveFeedbackIsError ? nil : { selectedTab = .plansAndOrders }
-                        )
-                        .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
-                    } else if !store.statusMessage.isEmpty {
-                        NoticeBanner(
-                            message: store.statusMessage,
-                            isError: store.isError
-                        )
-                        .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
-                    }
-                }
+                routeAndAccountSection
+                seatStrategySection
             }
             .navigationTitle("班车预约")
             .toolbar {
@@ -530,6 +175,391 @@ struct BookingView: View {
             } message: {
                 Text(alertMessage)
             }
+        }
+    }
+
+    private var loginPromptSection: some View {
+        Section {
+            HStack(spacing: 12) {
+                Image(systemName: "person.crop.circle.badge.exclamationmark")
+                    .font(.title2)
+                    .foregroundStyle(AppTheme.accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("尚未登录账号")
+                        .font(.subheadline.weight(.semibold))
+                    Text("登录后可查询班次并保存预约计划")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Button("去登录") {
+                    loginSlot = .A
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AppTheme.accent)
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private var routeAndAccountSection: some View {
+        Section("班次与账号") {
+            Picker("预约模式", selection: $bookingMode) {
+                ForEach(BookingMode.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: bookingMode) { newMode in
+                saveFeedback = ""
+                if newMode == .dual {
+                    syncAccountSelection()
+                } else {
+                    seatTargetSlot = .A
+                    manualSeatB = nil
+                }
+            }
+
+            DatePicker("乘车日期", selection: $date, displayedComponents: .date)
+                .environment(\.calendar, Self.beijingCalendar)
+                .environment(\.timeZone, BeijingTime.timeZone)
+                .onChange(of: date) { _ in
+                    syncAccountSelection()
+                    routeRequestSeq += 1
+                    seatRequestSeq += 1
+                    lastLoadedRoadSite = ""
+                    selectedRoadSite = ""
+                    routes = []
+                    selectedRouteId = ""
+                    seats = []
+                    manualSeatA = nil
+                    manualSeatB = nil
+                    saveFeedback = ""
+                    if !selectedAccountAId.isEmpty {
+                        scheduleRouteRefresh()
+                    }
+                }
+
+            accountPickersContent
+            routeFilterPickersContent
+        }
+    }
+
+    @ViewBuilder
+    private var accountPickersContent: some View {
+        if !store.accounts.isEmpty {
+            Picker("账号 A", selection: safeAccountABinding) {
+                ForEach(store.accounts) { acc in
+                    Text("账号 \(acc.slot.rawValue) · \(acc.displayName)").tag(acc.id)
+                }
+            }
+            .onChange(of: selectedAccountAId) { newValue in
+                saveFeedback = ""
+                if selectedAccountBId == newValue {
+                    selectedAccountBId = store.accounts.first(where: { $0.id != newValue })?.id ?? ""
+                    if bookingMode == .dual {
+                        let prevA = manualSeatA
+                        manualSeatA = manualSeatB
+                        manualSeatB = prevA
+                    }
+                }
+                if routes.isEmpty && !newValue.isEmpty {
+                    triggerInitialRouteLoadIfNeeded()
+                }
+            }
+
+            if bookingMode == .dual {
+                Picker("账号 B", selection: safeAccountBBinding) {
+                    Text("请选择账号 B").tag("")
+                    ForEach(store.accounts.filter { $0.id != selectedAccountAId }) { acc in
+                        Text("账号 \(acc.slot.rawValue) · \(acc.displayName)").tag(acc.id)
+                    }
+                }
+
+                if let warning = dualAccountReadinessWarning {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(AppTheme.warning)
+                        Text(warning)
+                            .font(.caption)
+                            .foregroundStyle(AppTheme.warning)
+                        Spacer(minLength: 0)
+                        if store.accounts.count < 2 {
+                            Button("登录 \(missingAccountSlot.rawValue)") {
+                                loginSlot = missingAccountSlot
+                            }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.borderless)
+                        } else {
+                            Button("去设置") {
+                                selectedTab = .settings
+                            }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var routeFilterPickersContent: some View {
+        Button {
+            scheduleRouteRefresh()
+        } label: {
+            HStack {
+                Label("刷新班次", systemImage: "arrow.clockwise")
+                Spacer()
+                if isLoadingRoutes {
+                    ProgressView()
+                }
+            }
+        }
+        .disabled(isLoadingRoutes || isSavingPlan || store.accounts.isEmpty)
+
+        if !startSites.isEmpty {
+            Picker("起点", selection: $selectedStartSite) {
+                ForEach(startSites, id: \.self) { Text($0).tag($0) }
+            }
+            .onChange(of: selectedStartSite) { newValue in
+                guard newValue != lastLoadedStartSite else { return }
+                lastLoadedStartSite = newValue
+                lastLoadedRoadSite = ""
+                selectedRoadSite = ""
+                clearDisplayedRoutesAndSeats()
+                scheduleRouteRefresh()
+            }
+        }
+
+        if !departureTimes.isEmpty {
+            Picker("发车时间", selection: $selectedDepartTime) {
+                ForEach(departureTimes, id: \.self) { Text($0).tag($0) }
+            }
+            .onChange(of: selectedDepartTime) { newValue in
+                guard newValue != lastLoadedDepartTime else { return }
+                lastLoadedDepartTime = newValue
+                lastLoadedRoadSite = ""
+                selectedRoadSite = ""
+                clearDisplayedRoutesAndSeats()
+                scheduleRouteRefresh()
+            }
+        }
+
+        if !roadSites.isEmpty {
+            Picker("途经/终点", selection: $selectedRoadSite) {
+                Text("全部").tag("")
+                ForEach(roadSites, id: \.self) { Text($0).tag($0) }
+            }
+            .onChange(of: selectedRoadSite) { newValue in
+                guard newValue != lastLoadedRoadSite else { return }
+                lastLoadedRoadSite = newValue
+                clearDisplayedRoutesAndSeats()
+                scheduleRouteRefresh()
+            }
+        }
+
+        if !routes.isEmpty {
+            Picker("班次", selection: $selectedRouteId) {
+                ForEach(routes) { route in
+                    Text("\(route.label) · \(route.depart) · \(route.statusText)").tag(route.id)
+                }
+            }
+            .onChange(of: selectedRouteId) { newRouteId in
+                seatRequestSeq += 1
+                seats = []
+                manualSeatA = nil
+                manualSeatB = nil
+                saveFeedback = ""
+                if seatMode == .manual && !newRouteId.isEmpty {
+                    scheduleSeatRefresh()
+                }
+            }
+
+            if let route = selectedRoute {
+                HStack(spacing: 8) {
+                    Text("余座 \(route.availableCount)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if let openAt = route.officialOpenAt {
+                        Text("·")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("开放时间 \(BeijingTime.formatDateTime(openAt))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+
+    private var seatStrategySection: some View {
+        Section("选座方式") {
+            Picker("选座方式", selection: $seatMode) {
+                ForEach(SeatSelectionMode.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: seatMode) { newMode in
+                saveFeedback = ""
+                if newMode != .auto && editMode.isEditing {
+                    editMode = .inactive
+                }
+                if newMode == .manual && selectedRoute != nil && seats.isEmpty {
+                    scheduleSeatRefresh()
+                }
+            }
+
+            if seatMode == .auto {
+                autoSeatContent
+            } else {
+                manualSeatContent
+            }
+
+            Button {
+                Task { @MainActor in await savePlan() }
+            } label: {
+                PrimaryActionButtonLabel(
+                    title: isSavingPlan ? "正在保存…" : "保存预约计划",
+                    icon: "checkmark.circle",
+                    isLoading: isSavingPlan
+                )
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(AppTheme.accent)
+            .disabled(isLoading || selectedRoute == nil)
+
+            if !saveFeedback.isEmpty {
+                NoticeBanner(
+                    message: saveFeedback,
+                    isError: saveFeedbackIsError,
+                    actionTitle: saveFeedbackIsError ? nil : "去查看",
+                    action: saveFeedbackIsError ? nil : { selectedTab = .plansAndOrders }
+                )
+                .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+            } else if !store.statusMessage.isEmpty {
+                NoticeBanner(
+                    message: store.statusMessage,
+                    isError: store.isError
+                )
+                .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var autoSeatContent: some View {
+        Text("按顺序优先选座，点右上角「编辑」可拖动排序")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+        ForEach(store.defaultSeatPreferences) { pref in
+            let rank = (store.defaultSeatPreferences.firstIndex(of: pref) ?? 0) + 1
+            HStack(spacing: 10) {
+                Text("\(rank)")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(AppTheme.accent)
+                    .frame(width: 20, height: 20)
+                    .background(
+                        AppTheme.accent.opacity(0.14),
+                        in: RoundedRectangle(cornerRadius: AppTheme.badgeRadius, style: .continuous)
+                    )
+                Text(pref.label)
+                    .font(.subheadline)
+                Spacer()
+                if !editMode.isEditing {
+                    Image(systemName: "line.3.horizontal")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .deleteDisabled(true)
+        .onMove { indices, newOffset in
+            store.defaultSeatPreferences.move(fromOffsets: indices, toOffset: newOffset)
+        }
+    }
+
+    @ViewBuilder
+    private var manualSeatContent: some View {
+        Button {
+            scheduleSeatRefresh()
+        } label: {
+            HStack {
+                Label("刷新座位", systemImage: "arrow.clockwise")
+                Spacer()
+                if isLoadingSeats {
+                    ProgressView()
+                }
+            }
+        }
+        .disabled(isLoading || selectedRoute == nil)
+
+        if bookingMode == .dual {
+            Picker("选座账号", selection: $seatTargetSlot) {
+                Text("账号 A：\(manualSeatA?.label ?? "未选")").tag(AccountSlot.A)
+                Text("账号 B：\(manualSeatB?.label ?? "未选")").tag(AccountSlot.B)
+            }
+            .pickerStyle(.segmented)
+        }
+
+        if selectedRoute == nil {
+            EmptyStateRow(
+                icon: "bus",
+                title: "请先选择班次",
+                subtitle: "选定班次后自动加载实时座位"
+            )
+        } else if !seats.isEmpty {
+            SeatMapGrid(
+                seats: seats,
+                seatA: manualSeatA,
+                seatB: manualSeatB,
+                activeTarget: bookingMode == .dual ? seatTargetSlot : .A,
+                onTap: { seat in
+                    guard seat.available else { return }
+                    saveFeedback = ""
+                    if bookingMode == .dual && seatTargetSlot == .B {
+                        if manualSeatA?.seq == seat.seq { return }
+                        manualSeatB = manualSeatB?.seq == seat.seq ? nil : seat
+                    } else {
+                        if bookingMode == .dual && manualSeatB?.seq == seat.seq { return }
+                        manualSeatA = manualSeatA?.seq == seat.seq ? nil : seat
+                    }
+                }
+            )
+
+            HStack(spacing: 12) {
+                HStack(spacing: 6) {
+                    SlotAvatar(slot: .A, active: manualSeatA != nil)
+                    Text(manualSeatA?.label ?? "未选")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(manualSeatA == nil ? .secondary : .primary)
+                }
+                if bookingMode == .dual {
+                    HStack(spacing: 6) {
+                        SlotAvatar(slot: .B, active: manualSeatB != nil)
+                        Text(manualSeatB?.label ?? "未选")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(manualSeatB == nil ? .secondary : .primary)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.top, 2)
+        } else if isLoadingSeats {
+            HStack(spacing: 10) {
+                ProgressView()
+                Text("正在加载座位…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 6)
+        } else {
+            EmptyStateRow(
+                icon: "square.grid.2x2",
+                title: "暂无座位数据",
+                subtitle: "点击「刷新座位」重新获取"
+            )
         }
     }
 
