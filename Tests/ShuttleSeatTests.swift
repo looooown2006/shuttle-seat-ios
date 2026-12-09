@@ -980,4 +980,37 @@ final class ShuttleSeatTests: XCTestCase {
             XCTFail("Expected failed relay state, got \(store.serviceHealth.relay)")
         }
     }
+
+    @MainActor
+    func testLocalHandoffChannelWorksEvenWhenRemoteRelayIsConfiguredAndFailing() async throws {
+        let (store, _) = makeStore()
+        defer {
+            store.paymentRelayURL = ""
+            store.paymentRelaySecret = ""
+        }
+
+        store.paymentRelayURL = "https://shuttle-pay.example.workers.dev"
+        store.paymentRelaySecret = "broken-secret"
+        let handoff = PaymentHandoffData(
+            paymentUrl: "https://pay.bucm.edu.cn/PayPreService/showselect",
+            formData: GatewayFormFields(partnerid: "P1", jsonData: "J1", sign: "S1")
+        )
+
+        MockURLProtocol.handler = { _ in
+            throw URLError(.timedOut)
+        }
+
+        // Remote channel fails with clear timeout message
+        do {
+            _ = try await store.issueWeChatHandoffURL(for: handoff, channel: .remote)
+            XCTFail("Expected remote channel timeout")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("超时"))
+        }
+
+        // Local channel still succeeds immediately on 127.0.0.1 despite broken remote relay
+        let localResult = try await store.issueWeChatHandoffURL(for: handoff, channel: .local)
+        XCTAssertFalse(localResult.isPublic)
+        XCTAssertTrue(localResult.url.absoluteString.hasPrefix("http://127.0.0.1:"))
+    }
 }

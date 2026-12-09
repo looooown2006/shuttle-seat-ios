@@ -2,6 +2,12 @@ import Foundation
 import UIKit
 import UserNotifications
 
+enum PaymentHandoffChannel {
+    case auto
+    case local
+    case remote
+}
+
 struct ServiceHealthSnapshot: Equatable {
     enum ProbeState: Equatable {
         case idle
@@ -518,16 +524,33 @@ final class BookingStore: ObservableObject {
         }
     }
 
-    func issueWeChatHandoffURL(for handoff: PaymentHandoffData) async throws -> (url: URL, isPublic: Bool) {
+    func issueWeChatHandoffURL(
+        for handoff: PaymentHandoffData,
+        channel: PaymentHandoffChannel = .auto
+    ) async throws -> (url: URL, isPublic: Bool) {
         let relay = paymentRelayURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !relay.isEmpty {
+        switch channel {
+        case .local:
+            let url = try await handoffServer.issueURL(for: handoff)
+            handoffKeepAliveUntil = Date().addingTimeInterval(10 * 60)
+            updateIdleTimer()
+            return (url, false)
+        case .remote:
+            guard !relay.isEmpty else {
+                throw GatewayError("尚未在「设置」配置公网支付中转地址")
+            }
             let url = try await client.createRemoteHandoffURL(relayBaseURL: relay, secret: paymentRelaySecret, handoff: handoff)
             return (url, true)
+        case .auto:
+            if !relay.isEmpty {
+                let url = try await client.createRemoteHandoffURL(relayBaseURL: relay, secret: paymentRelaySecret, handoff: handoff)
+                return (url, true)
+            }
+            let url = try await handoffServer.issueURL(for: handoff)
+            handoffKeepAliveUntil = Date().addingTimeInterval(10 * 60)
+            updateIdleTimer()
+            return (url, false)
         }
-        let url = try await handoffServer.issueURL(for: handoff)
-        handoffKeepAliveUntil = Date().addingTimeInterval(10 * 60)
-        updateIdleTimer()
-        return (url, false)
     }
 
     func updateIdleTimer() {

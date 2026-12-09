@@ -11,7 +11,9 @@ struct PaymentWebSheet: View {
     @State private var wechatLinkText: String?
     @State private var wechatLinkIsPublic = false
     @State private var handoffError: String?
+    @State private var lastFailedWasRemote = false
     @State private var isIssuingLink = false
+    @State private var issuingRemote = false
     @State private var isWebLoading = false
     @State private var webProgress: Double = 0
     @State private var webError: String?
@@ -78,7 +80,7 @@ struct PaymentWebSheet: View {
             VStack(spacing: 16) {
                 orderSummaryCard
 
-                Text("复制链接后粘贴到微信打开，即可完成支付。")
+                Text("给自己付款请直接用本机链接（秒生成、不依赖公网）；发给第二个人手机付款时再点公网链接。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -86,28 +88,32 @@ struct PaymentWebSheet: View {
 
                 VStack(spacing: 10) {
                     Button {
-                        Task { @MainActor in await copyAndOpenWeChat(openWeChat: true) }
+                        Task { @MainActor in await issueLink(channel: .local, openWeChat: true) }
                     } label: {
                         PrimaryActionButtonLabel(
-                            title: isIssuingLink ? "正在生成链接…" : "复制链接并打开微信",
+                            title: (isIssuingLink && !issuingRemote) ? "正在生成本机链接…" : "复制本机链接并打开微信",
                             icon: "doc.on.doc.fill",
-                            isLoading: isIssuingLink
+                            isLoading: isIssuingLink && !issuingRemote
                         )
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(AppTheme.wechatGreen)
                     .disabled(isIssuingLink)
 
-                    Button {
-                        Task { @MainActor in await copyAndOpenWeChat(openWeChat: false) }
-                    } label: {
-                        Text("仅复制链接")
-                            .font(.subheadline.weight(.medium))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 4)
+                    if isPublicRelayConfigured {
+                        Button {
+                            Task { @MainActor in await issueLink(channel: .remote, openWeChat: false) }
+                        } label: {
+                            PrimaryActionButtonLabel(
+                                title: (isIssuingLink && issuingRemote) ? "正在生成公网链接…" : "复制公网链接（发给他人）",
+                                icon: "link.badge.plus",
+                                isLoading: isIssuingLink && issuingRemote
+                            )
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(AppTheme.accent)
+                        .disabled(isIssuingLink)
                     }
-                    .buttonStyle(.bordered)
-                    .disabled(isIssuingLink)
                 }
 
                 if let wechatLinkText {
@@ -115,18 +121,38 @@ struct PaymentWebSheet: View {
                 }
 
                 if let handoffError {
-                    NoticeBanner(message: handoffError, isError: true)
+                    NoticeBanner(
+                        message: handoffError,
+                        isError: true,
+                        actionTitle: lastFailedWasRemote ? "改用本机链接" : nil,
+                        action: lastFailedWasRemote ? {
+                            Task { @MainActor in await issueLink(channel: .local, openWeChat: true) }
+                        } : nil
+                    )
                 }
 
-                Button("在应用内打开支付页") {
-                    webError = nil
-                    webProgress = 0
-                    isWebLoading = true
-                    confirmed = true
+                HStack(spacing: 18) {
+                    Button("仅复制本机链接") {
+                        Task { @MainActor in await issueLink(channel: .local, openWeChat: false) }
+                    }
+                    .font(.footnote)
+                    .foregroundStyle(AppTheme.accent)
+                    .disabled(isIssuingLink)
+
+                    Text("·")
+                        .font(.footnote)
+                        .foregroundStyle(.tertiary)
+
+                    Button("在应用内打开支付页") {
+                        webError = nil
+                        webProgress = 0
+                        isWebLoading = true
+                        confirmed = true
+                    }
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .disabled(isIssuingLink)
                 }
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .disabled(isIssuingLink)
                 .padding(.top, 4)
             }
             .padding()
@@ -156,14 +182,17 @@ struct PaymentWebSheet: View {
             Divider()
 
             HStack {
-                Text("当前链接模式")
+                Text("链接通道")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                StatusBadge(
-                    text: isPublicRelayConfigured ? "公网链接 · 可发给他人" : "本机链接 · 仅本机打开",
-                    tone: isPublicRelayConfigured ? .success : .warning
-                )
+                HStack(spacing: 6) {
+                    StatusBadge(text: "本机就绪", tone: .success)
+                    StatusBadge(
+                        text: isPublicRelayConfigured ? "公网已配" : "公网未配",
+                        tone: isPublicRelayConfigured ? .accent : .neutral
+                    )
+                }
             }
         }
         .padding(14)
@@ -233,13 +262,18 @@ struct PaymentWebSheet: View {
     }
 
     @MainActor
-    private func copyAndOpenWeChat(openWeChat: Bool) async {
+    private func issueLink(channel: PaymentHandoffChannel, openWeChat: Bool) async {
         guard !isIssuingLink else { return }
         isIssuingLink = true
-        defer { isIssuingLink = false }
+        issuingRemote = (channel == .remote)
+        defer {
+            isIssuingLink = false
+            issuingRemote = false
+        }
         handoffError = nil
+        lastFailedWasRemote = false
         do {
-            let result = try await store.issueWeChatHandoffURL(for: handoff)
+            let result = try await store.issueWeChatHandoffURL(for: handoff, channel: channel)
             UIPasteboard.general.string = result.url.absoluteString
             wechatLinkText = result.url.absoluteString
             wechatLinkIsPublic = result.isPublic
@@ -253,6 +287,7 @@ struct PaymentWebSheet: View {
                 }
             }
         } catch {
+            lastFailedWasRemote = (channel == .remote)
             handoffError = error.localizedDescription
         }
     }

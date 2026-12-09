@@ -294,7 +294,7 @@ final class OfficialClient {
         }
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
-        request.timeoutInterval = 15
+        request.timeoutInterval = 8
         request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(trimmedSecret)", forHTTPHeaderField: "Authorization")
         request.httpBody = try JSONEncoder().encode(handoff)
@@ -304,6 +304,10 @@ final class OfficialClient {
         do {
             (data, response) = try await relaySession.data(for: request)
         } catch {
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorTimedOut {
+                throw GatewayError("公网支付中转连接超时，可先改用本机链接给自己付款")
+            }
             throw GatewayError("连接支付中转服务失败：\(error.localizedDescription)")
         }
         guard let http = response as? HTTPURLResponse else {
