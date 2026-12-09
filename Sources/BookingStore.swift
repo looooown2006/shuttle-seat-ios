@@ -2,6 +2,20 @@ import Foundation
 import UIKit
 import UserNotifications
 
+struct ServiceHealthSnapshot: Equatable {
+    enum ProbeState: Equatable {
+        case idle
+        case checking
+        case healthy(String)
+        case warning(String)
+        case failed(String)
+    }
+
+    var official: ProbeState = .idle
+    var relay: ProbeState = .idle
+    var checkedAt: Date?
+}
+
 @MainActor
 final class BookingStore: ObservableObject {
     @Published var accounts: [AccountRecord] = []
@@ -17,6 +31,8 @@ final class BookingStore: ObservableObject {
         }
     }
     @Published var isBackgroundKeepAliveRunning: Bool = false
+    @Published var serviceHealth = ServiceHealthSnapshot()
+    @Published var isCheckingServices: Bool = false
     @Published var paymentRelayURL: String {
         didSet {
             UserDefaults.standard.set(paymentRelayURL.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Self.relayURLPrefKey)
@@ -187,6 +203,58 @@ final class BookingStore: ObservableObject {
         let updated = accounts[idx]
         saveState()
         return updated
+    }
+
+    var activePlanCount: Int {
+        plans.filter { $0.status == .scheduled || $0.status == .running }.count
+    }
+
+    func runServiceHealthCheck() async {
+        guard !isCheckingServices else { return }
+        isCheckingServices = true
+        serviceHealth.official = .checking
+        serviceHealth.relay = .checking
+        defer { isCheckingServices = false }
+
+        let targetSlot = account(for: .A)?.slot ?? accounts.first?.slot
+        let relayURL = paymentRelayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        async let officialResult = probeOfficialService(slot: targetSlot)
+        async let relayResult = probeRelayService(relayURL: relayURL)
+        let (officialState, relayState) = await (officialResult, relayResult)
+        serviceHealth = ServiceHealthSnapshot(
+            official: officialState,
+            relay: relayState,
+            checkedAt: Date()
+        )
+    }
+
+    private func probeOfficialService(slot: AccountSlot?) async -> ServiceHealthSnapshot.ProbeState {
+        guard let slot else {
+            return .warning("未登录")
+        }
+        let start = Date()
+        do {
+            _ = try await verifyAccountSession(slot: slot)
+            let ms = max(1, Int(Date().timeIntervalSince(start) * 1000))
+            return .healthy("正常 · \(ms)ms")
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    private func probeRelayService(relayURL: String) async -> ServiceHealthSnapshot.ProbeState {
+        if relayURL.isEmpty {
+            return .warning("本机模式")
+        }
+        let start = Date()
+        do {
+            _ = try await testPaymentRelay()
+            let ms = max(1, Int(Date().timeIntervalSince(start) * 1000))
+            return .healthy("正常 · \(ms)ms")
+        } catch {
+            return .failed(error.localizedDescription)
+        }
     }
 
     func testPaymentRelay() async throws -> String {

@@ -111,6 +111,8 @@ struct BookingView: View {
                     }
                 }
 
+                ServiceMonitorSection()
+
                 if store.accounts.isEmpty {
                     loginPromptSection
                 }

@@ -930,4 +930,54 @@ final class ShuttleSeatTests: XCTestCase {
             XCTAssertTrue(error.localizedDescription.contains("不匹配"))
         }
     }
+
+    @MainActor
+    func testRunServiceHealthCheckReportsHealthyAndFailedStates() async throws {
+        let (store, _) = makeStore()
+        defer {
+            store.paymentRelayURL = ""
+            store.paymentRelaySecret = ""
+        }
+
+        store.paymentRelayURL = ""
+        await store.runServiceHealthCheck()
+        XCTAssertEqual(store.serviceHealth.official, .warning("未登录"))
+        XCTAssertEqual(store.serviceHealth.relay, .warning("本机模式"))
+        XCTAssertNotNil(store.serviceHealth.checkedAt)
+
+        MockURLProtocol.handler = { request in
+            if request.url?.path == "/ping" {
+                return (200, self.jsonData(["ok": true]))
+            }
+            return (200, self.jsonData(["code": 0, "body": ["user_no": "U-MON", "real_name": "监控测试", "phone": "138"]]))
+        }
+        _ = try await store.saveLogin(slot: .A, session: OfficialSession(sid: "sid-mon-123456", cookie: "sid=sid-mon-123456"))
+        store.paymentRelayURL = "https://shuttle-pay.example.workers.dev"
+        store.paymentRelaySecret = "mon-secret"
+
+        await store.runServiceHealthCheck()
+        if case .healthy(let officialText) = store.serviceHealth.official {
+            XCTAssertTrue(officialText.hasPrefix("正常"))
+        } else {
+            XCTFail("Expected healthy official state, got \(store.serviceHealth.official)")
+        }
+        if case .healthy(let relayText) = store.serviceHealth.relay {
+            XCTAssertTrue(relayText.hasPrefix("正常"))
+        } else {
+            XCTFail("Expected healthy relay state, got \(store.serviceHealth.relay)")
+        }
+
+        MockURLProtocol.handler = { request in
+            if request.url?.path == "/ping" {
+                return (401, self.jsonData(["ok": false]))
+            }
+            return (200, self.jsonData(["code": 0, "body": ["user_no": "U-MON", "real_name": "监控测试", "phone": "138"]]))
+        }
+        await store.runServiceHealthCheck()
+        if case .failed(let msg) = store.serviceHealth.relay {
+            XCTAssertTrue(msg.contains("401"))
+        } else {
+            XCTFail("Expected failed relay state, got \(store.serviceHealth.relay)")
+        }
+    }
 }
