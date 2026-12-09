@@ -476,10 +476,10 @@ struct BookingView: View {
                 }
             }
         }
-        .deleteDisabled(true)
         .onMove { indices, newOffset in
             store.defaultSeatPreferences.move(fromOffsets: indices, toOffset: newOffset)
         }
+        .deleteDisabled(true)
     }
 
     @ViewBuilder
@@ -548,6 +548,10 @@ struct BookingView: View {
                 Spacer(minLength: 0)
             }
             .padding(.top, 2)
+
+            Text("若预选座位被占，将自动按默认偏好顺序退阶选座并提示")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         } else if isLoadingSeats {
             HStack(spacing: 10) {
                 ProgressView()

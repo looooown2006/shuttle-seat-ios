@@ -1013,4 +1013,99 @@ final class ShuttleSeatTests: XCTestCase {
         XCTAssertFalse(localResult.isPublic)
         XCTAssertTrue(localResult.url.absoluteString.hasPrefix("http://127.0.0.1:"))
     }
+
+    @MainActor
+    func testManualSeatPreOccupiedAndConflictFallbackFollowsUserPreferenceOrder() async throws {
+        let (store, _) = makeStore()
+        var submittedSeats: [String] = []
+        var bookCallCount = 0
+
+        MockURLProtocol.handler = { request in
+            let service = self.queryParam(request, "service")
+            switch service {
+            case "web.whimbrel.usns.user.info":
+                let sid = self.queryParam(request, "sid") ?? ""
+                let userNo = sid.contains("B") ? "U-B" : "U-A"
+                return (200, self.jsonData(["code": 0, "body": ["user_no": userNo, "real_name": userNo, "phone": "138"]]))
+            case "web.whimbrel.usns.fare.detail":
+                return (200, self.jsonData(["code": 0, "body": ["fare": 500]]))
+            case "web.whimbrel.usns.reservation.vehicle.list_shift":
+                return (200, self.jsonData(["code": 0, "body": ["list": [[
+                    "shift_id": "shift-1", "vehicle_enable_book": "1", "shift_booked_up": "0",
+                    "shift_expire": "0", "can_mend": "1", "exceed_book_time": "0", "shift_enable_book_today": "1"
+                ]]]]))
+            case "web.whimbrel.usns.reservation.vehicle.seat":
+                // Account A picked 21 (already occupied: bookable="2"), Account B picked 1 (still available: bookable="1")
+                // Window seat 10 and door seat 5 are available; custom preference puts .door before .window
+                return (200, self.jsonData(["code": 0, "body": ["story_count": 1, "row_list": [
+                    [
+                        "story_seq": 1, "row_seq": 1,
+                        "left": ["seat_list": [
+                            ["seat_seq": 1, "seat_desc": "1座", "bookable": "1"],
+                            ["seat_seq": 10, "seat_desc": "10座", "bookable": "1"]
+                        ]]
+                    ],
+                    [
+                        "story_seq": 1, "row_seq": 2,
+                        "left": ["is_door": "1", "seat_list": [
+                            ["seat_seq": 5, "seat_desc": "5座", "bookable": "1"]
+                        ]]
+                    ],
+                    [
+                        "story_seq": 1, "row_seq": 6,
+                        "left": ["seat_list": [
+                            ["seat_seq": 21, "seat_desc": "21座", "bookable": "2"]
+                        ]]
+                    ]
+                ]]]))
+            case "web.whimbrel.usns.reservation.vehicle.add":
+                bookCallCount += 1
+                let seq = self.queryParam(request, "seat_seq") ?? ""
+                submittedSeats.append(seq)
+                // First submit for A falls back to door seat 5 -> simulate submit-time conflict -> next preference is window seat 10!
+                if seq == "5" && bookCallCount == 1 {
+                    return (200, self.jsonData(["code": 1, "message": "该座位已被占用"]))
+                }
+                return (200, self.jsonData(["code": 0, "body": [
+                    "order_id": "ORD-\(seq)",
+                    "prepay": [
+                        "trade_url": "https://pay.bucm.edu.cn/PayPreService/showselect",
+                        "form_data": ["partnerid": "P", "jsonData": "J", "sign": "S"]
+                    ]
+                ]]))
+            default:
+                return (200, self.jsonData(["code": 0, "body": [:]]))
+            }
+        }
+
+        let accA = try await store.saveLogin(slot: .A, session: OfficialSession(sid: "sid-A-manual123", cookie: "sid=sid-A-manual123"))
+        let accB = try await store.saveLogin(slot: .B, session: OfficialSession(sid: "sid-B-manual123", cookie: "sid=sid-B-manual123"))
+        let seat21 = SeatInfo(seq: 21, label: "21座", officialSeatDesc: "21座", available: true, row: 6, storySeq: 1, side: "left", isWindow: true, isAisle: false, nearDoor: false, nearEmergencyExit: false, selectionPreference: nil)
+        let seat1 = SeatInfo(seq: 1, label: "1座", officialSeatDesc: "1座", available: true, row: 1, storySeq: 1, side: "left", isWindow: false, isAisle: true, nearDoor: false, nearEmergencyExit: false, selectionPreference: nil)
+
+        let openRoute = sampleRoute(openAt: Date().addingTimeInterval(-10))
+        // Custom preference order: frontRow (1 is reserved for B!), then door (5 -> conflict!), then window (10 -> succeeds!)
+        try await store.createPlan(
+            mode: .dual,
+            seatMode: .manual,
+            seatPreferences: [.frontRow, .door, .window, .aisle, .largeSpace, .emergencyExit, .random],
+            accountAId: accA.id,
+            accountBId: accB.id,
+            route: openRoute,
+            manualSeatA: seat21,
+            manualSeatB: seat1
+        )
+
+        // A skipped B's reserved manual seat 1, tried door 5 (conflict), fell back to window 10; B kept its manual seat 1!
+        XCTAssertEqual(submittedSeats, ["5", "10", "1"])
+        let task = try XCTUnwrap(store.tasks.first)
+        XCTAssertEqual(task.status, .paymentPending)
+        XCTAssertEqual(task.orders.count, 2)
+        XCTAssertEqual(task.orders[0].seat.seq, 10)
+        XCTAssertTrue(task.orders[0].selectionReason.contains("21座"))
+        XCTAssertTrue(task.orders[0].selectionReason.contains("退阶"))
+        XCTAssertEqual(task.orders[1].seat.seq, 1)
+        XCTAssertEqual(task.orders[1].selectionReason, "手动选座：1座")
+        XCTAssertTrue(store.statusMessage.contains("退阶"))
+    }
 }

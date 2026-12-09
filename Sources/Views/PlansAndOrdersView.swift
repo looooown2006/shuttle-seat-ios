@@ -228,6 +228,9 @@ struct PlansAndOrdersView: View {
                         Text(order.formattedFare)
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
+                        if order.selectionReason.contains("退阶") {
+                            StatusBadge(text: "已退阶", tone: .warning)
+                        }
                     }
                     Text(orderSubtitle(order))
                         .font(.caption2)

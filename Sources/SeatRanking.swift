@@ -19,8 +19,11 @@ enum SeatRanking {
                 seats.first { $0.seq == choice.seq && !blockedSeqs.contains($0.seq) }
             }
         }
+        return rankByPreferences(seats: seats, preferences: plan.seatPreferences, blockedSeqs: blockedSeqs)
+    }
 
-        let baseOrder = plan.seatPreferences.isEmpty ? SeatPreference.defaultOrder : plan.seatPreferences
+    static func rankByPreferences(seats: [SeatInfo], preferences: [SeatPreference], blockedSeqs: Set<Int> = []) -> [SeatInfo] {
+        let baseOrder = preferences.isEmpty ? SeatPreference.defaultOrder : preferences
         var orderedPresets: [SeatPreference] = []
         for pref in baseOrder where !orderedPresets.contains(pref) {
             orderedPresets.append(pref)

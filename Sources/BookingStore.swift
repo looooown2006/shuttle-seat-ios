@@ -664,11 +664,18 @@ final class BookingStore: ObservableObject {
                 endSiteId: plan.endSiteId
             )
             guard plans.contains(where: { $0.id == planId && $0.status == .scheduled }) else { return }
-            let initialSelected = Array(SeatRanking.rankSeats(seats: seats, plan: plan).prefix(plan.accountIds.count))
-            guard initialSelected.count == plan.accountIds.count,
-                  initialSelected.allSatisfy(\.available),
-                  Set(initialSelected.map(\.seq)).count == initialSelected.count else {
-                throw GatewayError(plan.seatMode == .auto ? "没有足够的可用座位完成自动选座" : "预选座位已不可用")
+            if plan.seatMode == .auto {
+                let initialSelected = Array(SeatRanking.rankSeats(seats: seats, plan: plan).prefix(plan.accountIds.count))
+                guard initialSelected.count == plan.accountIds.count,
+                      initialSelected.allSatisfy(\.available),
+                      Set(initialSelected.map(\.seq)).count == initialSelected.count else {
+                    throw GatewayError("没有足够的可用座位完成自动选座")
+                }
+            } else {
+                let availableSeats = seats.filter(\.available)
+                guard availableSeats.count >= plan.accountIds.count else {
+                    throw GatewayError("预选座位已不可用，且没有足够的可用空座完成自动退阶")
+                }
             }
 
             var preparedList: [PreparedBooking] = []
@@ -724,9 +731,23 @@ final class BookingStore: ObservableObject {
                     continue
                 }
                 var blocked = usedSeqs
+                let otherReservedManualSeqs: Set<Int> = {
+                    guard plan.seatMode == .manual else { return [] }
+                    var reserved = Set<Int>()
+                    for otherIdx in (index + 1)..<plan.manualSeats.count {
+                        let candidateSeq = plan.manualSeats[otherIdx].seq
+                        if cachedSeats.contains(where: { $0.seq == candidateSeq && $0.available }) {
+                            reserved.insert(candidateSeq)
+                        }
+                    }
+                    return reserved
+                }()
+                let manualChoice = (plan.seatMode == .manual && index < plan.manualSeats.count) ? plan.manualSeats[index] : nil
                 var currentSeat: SeatInfo?
+                var manualFallbackFrom: String?
+
                 if plan.seatMode == .auto {
-                    currentSeat = SeatRanking.rankSeats(seats: cachedSeats, plan: plan, blockedSeqs: blocked).first
+                    currentSeat = SeatRanking.rankByPreferences(seats: cachedSeats, preferences: plan.seatPreferences, blockedSeqs: blocked).first
                     if currentSeat == nil && !didRefreshOnConflict {
                         didRefreshOnConflict = true
                         if let refreshed = try? await client.fetchSeats(
@@ -739,21 +760,50 @@ final class BookingStore: ObservableObject {
                             endSiteId: plan.endSiteId
                         ) {
                             cachedSeats = refreshed
-                            currentSeat = SeatRanking.rankSeats(seats: cachedSeats, plan: plan, blockedSeqs: blocked).first
+                            currentSeat = SeatRanking.rankByPreferences(seats: cachedSeats, preferences: plan.seatPreferences, blockedSeqs: blocked).first
                         }
                     }
                 } else {
-                    currentSeat = initialSelected[index]
+                    if let manualChoice,
+                       let liveManual = cachedSeats.first(where: { $0.seq == manualChoice.seq && $0.available && !blocked.contains($0.seq) }) {
+                        currentSeat = liveManual
+                    } else {
+                        manualFallbackFrom = manualChoice?.label ?? "原预选座"
+                        let preferredBlocked = blocked.union(otherReservedManualSeqs)
+                        currentSeat = SeatRanking.rankByPreferences(seats: cachedSeats, preferences: plan.seatPreferences, blockedSeqs: preferredBlocked).first
+                            ?? SeatRanking.rankByPreferences(seats: cachedSeats, preferences: plan.seatPreferences, blockedSeqs: blocked).first
+                        if currentSeat == nil && !didRefreshOnConflict {
+                            didRefreshOnConflict = true
+                            if let refreshed = try? await client.fetchSeats(
+                                session: sess,
+                                vehicleId: plan.vehicleId,
+                                shiftId: plan.shiftId,
+                                shiftDirection: plan.shiftDirection,
+                                date: plan.date,
+                                startSiteId: plan.startSiteId,
+                                endSiteId: plan.endSiteId
+                            ) {
+                                cachedSeats = refreshed
+                                currentSeat = SeatRanking.rankByPreferences(seats: cachedSeats, preferences: plan.seatPreferences, blockedSeqs: preferredBlocked).first
+                                    ?? SeatRanking.rankByPreferences(seats: cachedSeats, preferences: plan.seatPreferences, blockedSeqs: blocked).first
+                            }
+                        }
+                    }
                 }
                 guard var seat = currentSeat else {
-                    lastError = GatewayError("没有足够的可用座位完成自动选座")
+                    lastError = GatewayError(plan.seatMode == .auto ? "没有足够的可用座位完成自动选座" : "预选座位已不可用，且没有足够的可用空座完成自动退阶")
                     continue
                 }
 
                 let orderRecId = "ord_\(UUID().uuidString.prefix(12).lowercased())"
-                let reason = plan.seatMode == .auto
-                    ? "自动选座：\(seat.selectionPreference?.label ?? "当前可用座位")"
-                    : "手动选座：\(seat.label)"
+                let reason: String
+                if plan.seatMode == .auto {
+                    reason = "自动选座：\(seat.selectionPreference?.label ?? "当前可用座位")"
+                } else if let fromLabel = manualFallbackFrom {
+                    reason = "手动原座 \(fromLabel) 被占，已按偏好退阶：\(seat.selectionPreference?.label ?? "当前可用座位")"
+                } else {
+                    reason = "手动选座：\(seat.label)"
+                }
                 var orderRecord = OrderRecord(
                     id: orderRecId,
                     accountId: accountId,
@@ -834,7 +884,7 @@ final class BookingStore: ObservableObject {
                         updateTask(task)
                         break
                     } catch {
-                        if plan.seatMode == .auto && SeatRanking.isSeatConflict(error) && conflictRetries < maxConflictRetries {
+                        if SeatRanking.isSeatConflict(error) && conflictRetries < maxConflictRetries {
                             conflictRetries += 1
                             blocked.insert(seat.seq)
                             usedSeqs.insert(seat.seq)
@@ -842,7 +892,9 @@ final class BookingStore: ObservableObject {
                             orderRecord.updatedAt = Date()
                             replaceOrder(in: &task, order: orderRecord)
                             updateTask(task)
-                            var nextSeat = SeatRanking.rankSeats(seats: cachedSeats, plan: plan, blockedSeqs: blocked).first
+                            let preferredBlocked = blocked.union(otherReservedManualSeqs)
+                            var nextSeat = SeatRanking.rankByPreferences(seats: cachedSeats, preferences: plan.seatPreferences, blockedSeqs: preferredBlocked).first
+                                ?? SeatRanking.rankByPreferences(seats: cachedSeats, preferences: plan.seatPreferences, blockedSeqs: blocked).first
                             if (conflictRetries >= 2 || nextSeat == nil) && !didRefreshOnConflict {
                                 didRefreshOnConflict = true
                                 if let refreshed = try? await client.fetchSeats(
@@ -855,13 +907,19 @@ final class BookingStore: ObservableObject {
                                     endSiteId: plan.endSiteId
                                 ) {
                                     cachedSeats = refreshed
-                                    nextSeat = SeatRanking.rankSeats(seats: cachedSeats, plan: plan, blockedSeqs: blocked).first
+                                    nextSeat = SeatRanking.rankByPreferences(seats: cachedSeats, preferences: plan.seatPreferences, blockedSeqs: preferredBlocked).first
+                                        ?? SeatRanking.rankByPreferences(seats: cachedSeats, preferences: plan.seatPreferences, blockedSeqs: blocked).first
                                 }
                             }
                             if let nextSeat {
                                 seat = nextSeat
                                 orderRecord.seat = nextSeat
-                                orderRecord.selectionReason = "自动选座（冲突回退）：\(nextSeat.selectionPreference?.label ?? "当前可用座位")"
+                                if plan.seatMode == .manual {
+                                    let origLabel = manualChoice?.label ?? "原预选座"
+                                    orderRecord.selectionReason = "手动原座 \(origLabel) 被占，已按偏好退阶：\(nextSeat.selectionPreference?.label ?? "当前可用座位")"
+                                } else {
+                                    orderRecord.selectionReason = "自动选座（冲突回退）：\(nextSeat.selectionPreference?.label ?? "当前可用座位")"
+                                }
                                 orderRecord.updatedAt = Date()
                                 continue
                             }
@@ -902,23 +960,25 @@ final class BookingStore: ObservableObject {
             }
             let saved = saveState()
             let saveSuffix = saved ? "" : "（本地状态保存失败）"
+            let hadManualFallback = plan.seatMode == .manual && task.orders.contains { $0.status == .success && $0.selectionReason.contains("退阶") }
+            let fallbackSuffix = hadManualFallback ? "（原预选座被占，已按偏好自动退阶）" : ""
 
             if hasUnknown && successCount > 0 {
                 let seatsDesc = task.orders.filter { $0.status == .success }.map { "\($0.slot.rawValue):\($0.seat.label)" }.joined(separator: " / ")
-                setNotice("部分预约成功（\(seatsDesc)），另有订单结果未知，请前往官方账号核对并完成付款\(saveSuffix)", error: true)
-                sendLocalNotification(title: "班车预约需核对", body: "\(plan.routeLabel)（\(seatsDesc)）部分成功，另有订单结果未知，请核对官方账号。")
+                setNotice("部分预约成功（\(seatsDesc)）\(fallbackSuffix)，另有订单结果未知，请前往官方账号核对并完成付款\(saveSuffix)", error: true)
+                sendLocalNotification(title: "班车预约需核对", body: "\(plan.routeLabel)（\(seatsDesc)）\(fallbackSuffix)部分成功，另有订单结果未知，请核对官方账号。")
             } else if hasUnknown {
                 let msg = lastError?.localizedDescription ?? "请前往官方账号核对是否已下单"
                 setNotice("预约结果未知：\(msg)\(saveSuffix)", error: true)
                 sendLocalNotification(title: "班车预约结果未知", body: msg)
             } else if successCount > 0 && successCount < plan.accountIds.count {
                 let seatsDesc = task.orders.filter { $0.status == .success }.map { "\($0.slot.rawValue):\($0.seat.label)" }.joined(separator: " / ")
-                setNotice("部分预约成功（\(seatsDesc)），请前往“计划与订单”手动付款并查看失败原因\(saveSuffix)", error: !saved)
-                sendLocalNotification(title: "班车部分预约成功", body: "\(plan.routeLabel)（\(seatsDesc)），请打开 App 完成支付并查看另一账号结果。")
+                setNotice("部分预约成功（\(seatsDesc)）\(fallbackSuffix)，请前往“计划与订单”手动付款并查看失败原因\(saveSuffix)", error: !saved)
+                sendLocalNotification(title: "班车部分预约成功", body: "\(plan.routeLabel)（\(seatsDesc)）\(fallbackSuffix)，请打开 App 完成支付并查看另一账号结果。")
             } else if successCount > 0 {
                 let seatsDesc = task.orders.filter { $0.status == .success }.map { "\($0.slot.rawValue):\($0.seat.label)" }.joined(separator: " / ")
-                setNotice("预约成功（\(seatsDesc)），请前往“计划与订单”手动付款\(saveSuffix)", error: !saved)
-                sendLocalNotification(title: "班车预约成功！", body: "\(plan.routeLabel)（\(seatsDesc)），请立即打开 App 完成支付。")
+                setNotice("预约成功（\(seatsDesc)）\(fallbackSuffix)，请前往“计划与订单”手动付款\(saveSuffix)", error: !saved)
+                sendLocalNotification(title: hadManualFallback ? "班车预约成功（已按偏好退阶）" : "班车预约成功！", body: "\(plan.routeLabel)（\(seatsDesc)）\(fallbackSuffix)，请立即打开 App 完成支付。")
             } else {
                 setNotice("预约失败：\(lastError?.localizedDescription ?? "未知错误")\(saveSuffix)", error: true)
                 sendLocalNotification(title: "班车预约失败", body: lastError?.localizedDescription ?? "请检查订单详情")
