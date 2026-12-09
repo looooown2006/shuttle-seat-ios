@@ -824,27 +824,41 @@ final class ShuttleSeatTests: XCTestCase {
                 officialOpenAt: now, preflightAt: now, status: status, error: nil, createdAt: now, updatedAt: now
             )
         }
+        let futureDate = BeijingTime.todayString(now: now.addingTimeInterval(7 * 86400))
         try vault.save(PaymentHandoffData(paymentUrl: "https://pay.bucm.edu.cn/PayPreService/showselect", formData: nil), key: "payment:ord-failed")
         try vault.save(PaymentHandoffData(paymentUrl: "https://pay.bucm.edu.cn/PayPreService/showselect", formData: nil), key: "payment:ord-unpaid")
+        try vault.save(PaymentHandoffData(paymentUrl: "https://pay.bucm.edu.cn/PayPreService/showselect", formData: nil), key: "payment:ord-expired")
 
         store.plans = [
             makePlan(id: "p-sched", status: .scheduled),
             makePlan(id: "p-done", status: .completed),
             makePlan(id: "p-unknown", status: .failed)
         ]
+        let expiredTask = BookingTask(
+            id: "t-expired", planId: "p-done", routeLabel: "R", date: "2020-01-01", depart: "08:00", mode: .single, status: .paymentPending,
+            orders: [OrderRecord(id: "ord-expired", accountId: "official-A", slot: .A, seat: seat, selectionReason: "A", status: .success, orderId: "O-EXP", fareFen: 500, hasPayment: true, paymentError: nil, error: nil, submittedAt: now, createdAt: now, updatedAt: now)],
+            error: nil, preflightStartedAt: now, officialOpenObservedAt: now, seatRequestStartedAt: now, createdAt: now, updatedAt: now
+        )
+        let activeUnpaidTask = BookingTask(
+            id: "t-unpaid", planId: "p-done", routeLabel: "R", date: futureDate, depart: "20:40", mode: .single, status: .paymentPending,
+            orders: [OrderRecord(id: "ord-unpaid", accountId: "official-A", slot: .A, seat: seat, selectionReason: "A", status: .success, orderId: "O1", fareFen: 500, hasPayment: true, paymentError: nil, error: nil, submittedAt: now, createdAt: now, updatedAt: now)],
+            error: nil, preflightStartedAt: now, officialOpenObservedAt: now, seatRequestStartedAt: now, createdAt: now, updatedAt: now
+        )
+        XCTAssertTrue(expiredTask.isPaymentExpired(now: now))
+        XCTAssertEqual(expiredTask.activePayableOrderCount(now: now), 0)
+        XCTAssertFalse(activeUnpaidTask.isPaymentExpired(now: now))
+        XCTAssertEqual(activeUnpaidTask.activePayableOrderCount(now: now), 1)
+
         store.tasks = [
             BookingTask(
-                id: "t-failed", planId: "p-done", routeLabel: "R", date: "2026-12-01", depart: "20:40", mode: .single, status: .failed,
+                id: "t-failed", planId: "p-done", routeLabel: "R", date: "2020-01-01", depart: "20:40", mode: .single, status: .failed,
                 orders: [OrderRecord(id: "ord-failed", accountId: "official-A", slot: .A, seat: seat, selectionReason: "A", status: .failed, orderId: nil, fareFen: 500, hasPayment: false, paymentError: nil, error: "err", submittedAt: now, createdAt: now, updatedAt: now)],
                 error: "err", preflightStartedAt: now, officialOpenObservedAt: now, seatRequestStartedAt: now, createdAt: now, updatedAt: now
             ),
+            expiredTask,
+            activeUnpaidTask,
             BookingTask(
-                id: "t-unpaid", planId: "p-done", routeLabel: "R", date: "2026-12-01", depart: "20:40", mode: .single, status: .paymentPending,
-                orders: [OrderRecord(id: "ord-unpaid", accountId: "official-A", slot: .A, seat: seat, selectionReason: "A", status: .success, orderId: "O1", fareFen: 500, hasPayment: true, paymentError: nil, error: nil, submittedAt: now, createdAt: now, updatedAt: now)],
-                error: nil, preflightStartedAt: now, officialOpenObservedAt: now, seatRequestStartedAt: now, createdAt: now, updatedAt: now
-            ),
-            BookingTask(
-                id: "t-unknown", planId: "p-unknown", routeLabel: "R", date: "2026-12-01", depart: "20:40", mode: .single, status: .resultUnknown,
+                id: "t-unknown", planId: "p-unknown", routeLabel: "R", date: "2020-01-01", depart: "20:40", mode: .single, status: .resultUnknown,
                 orders: [OrderRecord(id: "ord-unk", accountId: "official-A", slot: .A, seat: seat, selectionReason: "A", status: .unknown, orderId: nil, fareFen: 500, hasPayment: false, paymentError: nil, error: "timeout", submittedAt: now, createdAt: now, updatedAt: now)],
                 error: "timeout", preflightStartedAt: now, officialOpenObservedAt: now, seatRequestStartedAt: now, createdAt: now, updatedAt: now
             )
@@ -852,10 +866,11 @@ final class ShuttleSeatTests: XCTestCase {
 
         XCTAssertTrue(store.hasClearableHistory)
         let removed = store.clearHistory()
-        XCTAssertEqual(removed, 2) // p-done + t-failed
+        XCTAssertEqual(removed, 3) // p-done + t-failed + t-expired
         XCTAssertEqual(Set(store.plans.map(\.id)), Set(["p-sched", "p-unknown"]))
         XCTAssertEqual(Set(store.tasks.map(\.id)), Set(["t-unpaid", "t-unknown"]))
         XCTAssertNil(store.paymentHandoff(for: "ord-failed"))
+        XCTAssertNil(store.paymentHandoff(for: "ord-expired"))
         XCTAssertNotNil(store.paymentHandoff(for: "ord-unpaid"))
     }
 

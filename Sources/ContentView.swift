@@ -8,7 +8,7 @@ struct ContentView: View {
 
     private var pendingBadgeCount: Int {
         let activePlans = store.plans.filter { $0.status == .scheduled || $0.status == .running }.count
-        let unpaidOrders = store.tasks.flatMap(\.orders).filter { $0.status == .success && $0.hasPayment }.count
+        let unpaidOrders = store.tasks.reduce(0) { $0 + $1.activePayableOrderCount() }
         return activePlans + unpaidOrders
     }
 

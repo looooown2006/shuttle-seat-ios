@@ -302,10 +302,15 @@ final class BookingStore: ObservableObject {
     }
 
     private static func isClearableTask(_ task: BookingTask) -> Bool {
+        if task.orders.contains(where: { $0.status == .unknown }) {
+            return false
+        }
         switch task.status {
         case .failed:
-            return !task.orders.contains { $0.status == .unknown || $0.status == .success }
-        case .running, .resultUnknown, .paymentPending, .partialPaymentPending:
+            return !task.orders.contains { $0.status == .success }
+        case .paymentPending, .partialPaymentPending:
+            return task.isPaymentExpired()
+        case .running, .resultUnknown:
             return false
         }
     }

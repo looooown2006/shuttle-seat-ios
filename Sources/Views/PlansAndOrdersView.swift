@@ -100,7 +100,7 @@ struct PlansAndOrdersView: View {
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("将删除已完成、已取消和失败的记录，待执行计划与待支付订单会保留。")
+                Text("将删除已完成、已取消、失败及已过期的记录，待执行计划与未过期的待支付订单会保留。")
             }
             .alert(
                 "无法打开支付页",
@@ -173,12 +173,18 @@ struct PlansAndOrdersView: View {
 
     @ViewBuilder
     private func taskRow(_ task: BookingTask) -> some View {
+        let paymentExpired = task.isPaymentExpired()
+        let showExpiredBadge = paymentExpired && (task.status == .paymentPending || task.status == .partialPaymentPending)
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
                 Text(task.routeLabel)
                     .font(.subheadline.weight(.semibold))
                 Spacer(minLength: 0)
-                StatusBadge(text: task.status.label, tone: AppTheme.taskTone(task.status))
+                if showExpiredBadge {
+                    StatusBadge(text: "已过期", tone: .neutral)
+                } else {
+                    StatusBadge(text: task.status.label, tone: AppTheme.taskTone(task.status))
+                }
             }
 
             Text("\(task.date) \(task.depart) · \(task.mode.title)")
@@ -210,14 +216,14 @@ struct PlansAndOrdersView: View {
 
             ForEach(task.orders) { order in
                 Divider()
-                orderRow(order)
+                orderRow(order, paymentExpired: paymentExpired)
             }
         }
         .padding(.vertical, 4)
     }
 
     @ViewBuilder
-    private func orderRow(_ order: OrderRecord) -> some View {
+    private func orderRow(_ order: OrderRecord, paymentExpired: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 10) {
                 SlotAvatar(slot: order.slot)
@@ -250,26 +256,33 @@ struct PlansAndOrdersView: View {
             }
 
             if order.status == .success && order.hasPayment {
-                Button {
-                    if let handoff = store.paymentHandoff(for: order.id) {
-                        paymentSheetItem = PaymentSheetPayload(id: order.id, order: order, handoff: handoff)
-                    } else {
-                        let message = "未找到该订单的本地支付信息，请前往官方账号完成支付"
-                        store.setNotice(message, error: true)
-                        missingPaymentMessage = message
+                if paymentExpired {
+                    Text("已过发车时间，支付入口已关闭")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 2)
+                } else {
+                    Button {
+                        if let handoff = store.paymentHandoff(for: order.id) {
+                            paymentSheetItem = PaymentSheetPayload(id: order.id, order: order, handoff: handoff)
+                        } else {
+                            let message = "未找到该订单的本地支付信息，请前往官方账号完成支付"
+                            store.setNotice(message, error: true)
+                            missingPaymentMessage = message
+                        }
+                    } label: {
+                        PrimaryActionButtonLabel(title: "去支付", icon: "creditcard.fill")
+                            .foregroundStyle(.white)
+                            .padding(.vertical, 6)
+                            .padding(.horizontal, 12)
+                            .background(
+                                AppTheme.wechatGreen,
+                                in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
+                            )
                     }
-                } label: {
-                    PrimaryActionButtonLabel(title: "去支付", icon: "creditcard.fill")
-                        .foregroundStyle(.white)
-                        .padding(.vertical, 6)
-                        .padding(.horizontal, 12)
-                        .background(
-                            AppTheme.wechatGreen,
-                            in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
-                        )
+                    .buttonStyle(.borderless)
+                    .padding(.top, 2)
                 }
-                .buttonStyle(.borderless)
-                .padding(.top, 2)
             }
         }
     }

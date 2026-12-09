@@ -275,6 +275,18 @@ struct BookingTask: Codable, Identifiable, Equatable {
     var seatRequestStartedAt: Date?
     let createdAt: Date
     var updatedAt: Date
+
+    func isPaymentExpired(now: Date = Date()) -> Bool {
+        if let departure = BeijingTime.departureDate(date: date, depart: depart) {
+            return departure <= now
+        }
+        return now.timeIntervalSince(createdAt) >= 2 * 3600
+    }
+
+    func activePayableOrderCount(now: Date = Date()) -> Int {
+        guard !isPaymentExpired(now: now) else { return 0 }
+        return orders.filter { $0.status == .success && $0.hasPayment }.count
+    }
 }
 
 struct PersistedState: Codable {
@@ -333,8 +345,7 @@ enum BeijingTime {
         return String(format: "%02d:%02d 后开放", locale: posixLocale, minutes, seconds)
     }
 
-    /// Official booking window opens 20 minutes before departure in Beijing time.
-    static func plannedOpeningDate(date: String, depart: String) -> Date? {
+    static func departureDate(date: String, depart: String) -> Date? {
         let trimmedDate = date.trimmingCharacters(in: .whitespacesAndNewlines)
         let dateParts = trimmedDate.split(separator: "-", omittingEmptySubsequences: false)
         let timeParts = depart.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":", omittingEmptySubsequences: false)
@@ -357,7 +368,12 @@ enum BeijingTime {
         comps.hour = hour
         comps.minute = minute
         comps.second = second
-        guard comps.isValidDate(in: calendar), let departure = calendar.date(from: comps) else { return nil }
-        return departure.addingTimeInterval(-20 * 60)
+        guard comps.isValidDate(in: calendar) else { return nil }
+        return calendar.date(from: comps)
+    }
+
+    /// Official booking window opens 20 minutes before departure in Beijing time.
+    static func plannedOpeningDate(date: String, depart: String) -> Date? {
+        departureDate(date: date, depart: depart)?.addingTimeInterval(-20 * 60)
     }
 }
