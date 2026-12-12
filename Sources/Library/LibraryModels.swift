@@ -64,31 +64,38 @@ struct LibrarySeat: Codable, Identifiable, Equatable {
     var resvInfo: [LibrarySeatResvSlot]
 
     var id: Int { devId }
-    var xPercent: Double? { coordinateComponent(at: 0) }
-    var yPercent: Double? { coordinateComponent(at: 1) }
+    var xPercent: Double? { parsedCoordinate?.0 }
+    var yPercent: Double? { parsedCoordinate?.1 }
 
-    private func coordinateComponent(at index: Int) -> Double? {
+    private var parsedCoordinate: (Double, Double)? {
         guard let coordinate = coordinate else { return nil }
         let parts = coordinate.split(separator: ",", omittingEmptySubsequences: false)
         guard parts.count == 2,
-              let value = Double(parts[index].trimmingCharacters(in: .whitespacesAndNewlines)),
-              value.isFinite else { return nil }
-        return min(100, max(0, value))
+              let x = Double(parts[0].trimmingCharacters(in: .whitespacesAndNewlines)),
+              let y = Double(parts[1].trimmingCharacters(in: .whitespacesAndNewlines)),
+              x.isFinite, y.isFinite else { return nil }
+        return (min(100, max(0, x)), min(100, max(0, y)))
     }
 
     func availability(from beginTime: String, to endTime: String) -> LibrarySeatAvailability {
         guard devStatus == 0, openState != 0 else { return .unavailable }
         // Time-only inputs share the date of the first dated endpoint.
-        let endpoints = [beginTime, endTime] + resvInfo.flatMap { [$0.startTime, $0.endTime] }
-        let anchorDate = endpoints.first(where: { $0.count == 19 }).map { String($0.prefix(10)) }
-            ?? "2000-01-01"
-        guard let begin = Self.parseTime(beginTime, anchorDate: anchorDate),
-              let end = Self.parseTime(endTime, anchorDate: anchorDate),
+        let anchorDate: String = {
+            if beginTime.count == 19 { return String(beginTime.prefix(10)) }
+            if endTime.count == 19 { return String(endTime.prefix(10)) }
+            for slot in resvInfo {
+                if slot.startTime.count == 19 { return String(slot.startTime.prefix(10)) }
+                if slot.endTime.count == 19 { return String(slot.endTime.prefix(10)) }
+            }
+            return "2000-01-01"
+        }()
+        guard let begin = Self.parseTimestampKey(beginTime, anchorDate: anchorDate),
+              let end = Self.parseTimestampKey(endTime, anchorDate: anchorDate),
               begin < end else { return .unavailable }
 
         for slot in resvInfo {
-            guard let slotBegin = Self.parseTime(slot.startTime, anchorDate: anchorDate),
-                  let slotEnd = Self.parseTime(slot.endTime, anchorDate: anchorDate),
+            guard let slotBegin = Self.parseTimestampKey(slot.startTime, anchorDate: anchorDate),
+                  let slotEnd = Self.parseTimestampKey(slot.endTime, anchorDate: anchorDate),
                   slotBegin < slotEnd else { return .unavailable }
             if begin < slotEnd && slotBegin < end { return .conflict }
         }
@@ -100,28 +107,65 @@ struct LibrarySeat: Codable, Identifiable, Equatable {
         return state == .available || state == .partiallyOccupied
     }
 
-    private static func parseTime(_ value: String, anchorDate: String) -> Date? {
-        let format: String
-        let input: String
-        switch value.count {
-        case 5:
-            format = "yyyy-MM-dd HH:mm"
-            input = anchorDate + " " + value
-        case 19:
-            format = "yyyy-MM-dd HH:mm:ss"
-            input = value
-        default:
+    /// Zero-allocation monotonic Beijing timestamp key (`YYYYMMDDHHMMSS`) with strict calendar validation.
+    private static func parseTimestampKey(_ value: String, anchorDate: String) -> Int64? {
+        let b = Array(value.utf8)
+        let year: Int
+        let month: Int
+        let day: Int
+        let hour: Int
+        let minute: Int
+        let second: Int
+        if b.count == 19 {
+            guard b[4] == 45, b[7] == 45, b[10] == 32, b[13] == 58, b[16] == 58,
+                  let y = parseDigits(b, 0, 4),
+                  let m = parseDigits(b, 5, 2),
+                  let d = parseDigits(b, 8, 2),
+                  let hh = parseDigits(b, 11, 2),
+                  let mm = parseDigits(b, 14, 2),
+                  let ss = parseDigits(b, 17, 2) else { return nil }
+            year = y; month = m; day = d; hour = hh; minute = mm; second = ss
+        } else if b.count == 5 {
+            let a = Array(anchorDate.utf8)
+            guard a.count == 10, a[4] == 45, a[7] == 45, b[2] == 58,
+                  let y = parseDigits(a, 0, 4),
+                  let m = parseDigits(a, 5, 2),
+                  let d = parseDigits(a, 8, 2),
+                  let hh = parseDigits(b, 0, 2),
+                  let mm = parseDigits(b, 3, 2) else { return nil }
+            year = y; month = m; day = d; hour = hh; minute = mm; second = 0
+        } else {
             return nil
         }
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = BeijingTime.posixLocale
-        formatter.timeZone = BeijingTime.timeZone
-        formatter.dateFormat = format
-        formatter.isLenient = false
-        guard let date = formatter.date(from: input),
-              formatter.string(from: date) == input else { return nil }
-        return date
+        guard (1...12).contains(month),
+              (0...23).contains(hour),
+              (0...59).contains(minute),
+              (0...59).contains(second),
+              day >= 1, day <= daysInMonth(year: year, month: month) else { return nil }
+        let dateKey = Int64(year) * 10_000 + Int64(month) * 100 + Int64(day)
+        let timeKey = Int64(hour) * 10_000 + Int64(minute) * 100 + Int64(second)
+        return dateKey * 1_000_000 + timeKey
+    }
+
+    private static func parseDigits(_ bytes: [UInt8], _ start: Int, _ length: Int) -> Int? {
+        var acc = 0
+        for idx in start..<(start + length) {
+            let ch = bytes[idx]
+            guard ch >= 48 && ch <= 57 else { return nil }
+            acc = acc * 10 + Int(ch - 48)
+        }
+        return acc
+    }
+
+    private static func daysInMonth(year: Int, month: Int) -> Int {
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12: return 31
+        case 4, 6, 9, 11: return 30
+        case 2:
+            let isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+            return isLeap ? 29 : 28
+        default: return 0
+        }
     }
 }
 

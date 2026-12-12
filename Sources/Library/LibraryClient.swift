@@ -252,17 +252,28 @@ final class LibraryClient {
         _ = try await request("reserve/delete", body: ["uuid": uuid], cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
     }
 
-    static func parseHTTPDate(_ raw: String?) -> Date? {
-        guard let raw = raw else { return nil }
+    private static let httpDateLock = NSLock()
+    private static let httpDateFormatters: [DateFormatter] = [
+        "EEE, dd MMM yyyy HH:mm:ss 'GMT'",
+        "EEEE, dd-MMM-yy HH:mm:ss 'GMT'",
+        "EEE MMM d HH:mm:ss yyyy"
+    ].map { format in
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.isLenient = false
+        formatter.dateFormat = format
+        return formatter
+    }
+
+    static func parseHTTPDate(_ raw: String?) -> Date? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        httpDateLock.lock()
+        defer { httpDateLock.unlock() }
         // RFC 7231 recipients also accept the two obsolete HTTP-date formats.
-        for format in ["EEE, dd MMM yyyy HH:mm:ss 'GMT'", "EEEE, dd-MMM-yy HH:mm:ss 'GMT'", "EEE MMM d HH:mm:ss yyyy"] {
-            formatter.dateFormat = format
-            if let date = formatter.date(from: raw.trimmingCharacters(in: .whitespacesAndNewlines)) { return date }
+        for formatter in httpDateFormatters {
+            if let date = formatter.date(from: raw) { return date }
         }
         return nil
     }
