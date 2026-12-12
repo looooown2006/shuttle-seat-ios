@@ -1,7 +1,9 @@
 import SwiftUI
 
 enum AppTab: Hashable {
+    case workbench
     case booking
+    case library
     case plansAndOrders
     case settings
 }
@@ -74,6 +76,42 @@ enum AppTheme {
         case .success: return .success
         case .failed: return .danger
         case .unknown: return .warning
+        }
+    }
+
+    static func libraryTone(_ status: LibraryPlanStatus) -> StatusTone {
+        switch status {
+        case .scheduled: return .accent
+        case .prewarming, .running: return .warning
+        case .completed: return .success
+        case .failed: return .danger
+        case .cancelled: return .neutral
+        }
+    }
+
+    static func libraryStatusLabel(_ status: LibraryPlanStatus) -> String {
+        switch status {
+        case .scheduled: return "待执行"
+        case .prewarming: return "预热中"
+        case .running: return "执行中"
+        case .completed: return "已完成"
+        case .failed: return "失败"
+        case .cancelled: return "已取消"
+        }
+    }
+
+    static func probeBadge(_ state: ServiceHealthSnapshot.ProbeState) -> (String, StatusTone) {
+        switch state {
+        case .idle:
+            return ("待检测", .neutral)
+        case .checking:
+            return ("检测中", .accent)
+        case .healthy(let detail):
+            return (detail, .success)
+        case .warning(let detail):
+            return (detail, .warning)
+        case .failed:
+            return ("异常", .danger)
         }
     }
 }

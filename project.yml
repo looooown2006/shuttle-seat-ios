@@ -22,7 +22,7 @@ targets:
     info:
       path: Sources/Info.plist
       properties:
-        CFBundleDisplayName: 班车预约
+        CFBundleDisplayName: 北中医工作台
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
@@ -37,8 +37,15 @@ targets:
           - wxworkrdm
           - alipay
           - alipays
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: com.shuttleseat.ios.url
+            CFBundleURLSchemes:
+              - shuttleseat
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: false
+    dependencies:
+      - sdk: AppIntents.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.shuttleseat.ios

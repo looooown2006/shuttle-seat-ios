@@ -1,0 +1,343 @@
+import Foundation
+import Combine
+import UserNotifications
+
+@MainActor
+final class LibraryStore: ObservableObject {
+    @Published private(set) var userInfo: LibraryUserInfo?
+    @Published private(set) var floors: [LibraryFloor] = []
+    @Published var selectedFloorId: Int?
+    @Published var selectedRoomId: Int?
+    @Published private(set) var seats: [LibrarySeat] = []
+    @Published private(set) var floorplanImages: [Int: Data] = [:]
+    @Published private(set) var isLoadingFloorplan = false
+    @Published private(set) var studyRoomKinds: [LibraryStudyRoomKind] = []
+    @Published private(set) var studyRooms: [LibraryStudyRoom] = []
+    @Published private(set) var myReservations: [LibraryReservationItem] = []
+    @Published private(set) var plans: [LibraryPlan] = []
+    @Published private(set) var records: [LibraryExecutionRecord] = []
+    @Published private(set) var favoriteSeatKeys: Set<String> = []
+    @Published private(set) var companions: [LibraryCompanion] = []
+    @Published private(set) var isLoadingMenu = false
+    @Published private(set) var isLoadingSeats = false
+    @Published private(set) var isLoadingStudyRooms = false
+    @Published private(set) var isSubmitting = false
+    @Published private(set) var statusMessage = ""
+    @Published private(set) var isError = false
+    @Published private(set) var serverClockOffsetSeconds: TimeInterval = 0
+
+    let client: LibraryClient
+    var onKeepAliveDemandChanged: (() -> Void)?
+    var hasPendingScheduledPlan: Bool {
+        plans.contains { [.scheduled, .prewarming, .running].contains($0.status) }
+    }
+    var activePlanCount: Int { plans.filter { [.scheduled, .prewarming, .running].contains($0.status) }.count }
+
+    private let authProvider: WebVPNAuthProviding
+    private let stateURL: URL
+    private let autoStartScheduler: Bool
+    private let enableNotifications: Bool
+    private var cachedToken: String?
+    private var seatLoadSequence = 0
+    private var timer: Timer?
+    private var runningPlanIds = Set<String>()
+    private var prefetchedKeys: [String: LibraryPublicKey] = [:]
+    private var previousPendingState = false
+
+    private struct PersistedState: Codable {
+        var plans: [LibraryPlan]
+        var records: [LibraryExecutionRecord]
+        var favoriteSeatKeys: Set<String>
+        var companions: [LibraryCompanion]
+    }
+
+    init(authProvider: WebVPNAuthProviding, client: LibraryClient = LibraryClient(), stateDirectory: URL? = nil, autoStartScheduler: Bool = true, enableNotifications: Bool = true) {
+        self.authProvider = authProvider
+        self.client = client
+        self.autoStartScheduler = autoStartScheduler
+        self.enableNotifications = enableNotifications
+        let directory = stateDirectory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        stateURL = directory.appendingPathComponent("library-workbench-state.json")
+        if let data = try? Data(contentsOf: stateURL),
+           let state = try? JSONDecoder().decode(PersistedState.self, from: data) {
+            plans = state.plans
+            records = Array(state.records.suffix(100))
+            favoriteSeatKeys = state.favoriteSeatKeys
+            companions = state.companions
+        }
+        previousPendingState = hasPendingScheduledPlan
+        if enableNotifications {
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        }
+        if autoStartScheduler { updateScheduler() }
+    }
+
+    func ensureSession() async throws -> (cookieHeader: String, user: LibraryUserInfo) {
+        if !(await authProvider.refreshWebVPNSessionIfNeeded()) { throw LibraryError.authRequired }
+        guard let session = authProvider.webVPNSession, !session.cookieHeader.isEmpty else { throw LibraryError.authRequired }
+        do {
+            let result = try await client.fetchUserInfo(cookieHeader: session.cookieHeader)
+            userInfo = result.user
+            cachedToken = result.user.token
+            if let serverDate = result.serverDate {
+                serverClockOffsetSeconds = min(30, max(-30, serverDate.timeIntervalSinceNow))
+            }
+            return (session.cookieHeader, result.user)
+        } catch LibraryError.tokenExpired {
+            guard await authProvider.refreshWebVPNSessionIfNeeded(),
+                  let refreshed = authProvider.webVPNSession else { throw LibraryError.authRequired }
+            let result = try await client.fetchUserInfo(cookieHeader: refreshed.cookieHeader)
+            userInfo = result.user
+            cachedToken = result.user.token
+            if let serverDate = result.serverDate {
+                serverClockOffsetSeconds = min(30, max(-30, serverDate.timeIntervalSinceNow))
+            }
+            return (refreshed.cookieHeader, result.user)
+        }
+    }
+
+    func refreshOverview() async {
+        isLoadingMenu = true
+        defer { isLoadingMenu = false }
+        do {
+            let auth = try await ensureSession()
+            async let floorResult = client.fetchSeatMenu(cookieHeader: auth.cookieHeader, token: auth.user.token)
+            async let kindResult = client.fetchRoomMenu(cookieHeader: auth.cookieHeader, token: auth.user.token)
+            async let reservationResult = client.fetchMyReservations(beginDate: "", endDate: "", cookieHeader: auth.cookieHeader, token: auth.user.token)
+            floors = try await floorResult
+            studyRoomKinds = try await kindResult
+            myReservations = (try? await reservationResult) ?? []
+            if selectedFloorId == nil { selectedFloorId = floors.first?.id }
+            if selectedRoomId == nil { selectedRoomId = floors.first?.children.first?.id }
+            setNotice("图书馆信息已更新")
+        } catch { setNotice(error.localizedDescription, error: true) }
+    }
+
+    func loadSeats(roomId: Int, date: String) async {
+        seatLoadSequence += 1
+        let sequence = seatLoadSequence
+        isLoadingSeats = true
+        async let floorplanTask: Void = loadFloorplan(roomId: roomId)
+        do {
+            let auth = try await ensureSession()
+            let result = try await client.fetchSeats(roomId: roomId, date: date, cookieHeader: auth.cookieHeader, token: auth.user.token)
+            if sequence == seatLoadSequence { seats = result }
+        } catch {
+            if sequence == seatLoadSequence { setNotice(error.localizedDescription, error: true) }
+        }
+        _ = await floorplanTask
+        if sequence == seatLoadSequence { isLoadingSeats = false }
+    }
+
+    func loadFloorplan(roomId: Int) async {
+        guard floorplanImages[roomId] == nil else { return }
+        isLoadingFloorplan = true
+        defer { isLoadingFloorplan = false }
+        do {
+            let auth = try await ensureSession()
+            floorplanImages[roomId] = try await client.fetchFloorplanImageData(roomId: roomId, cookieHeader: auth.cookieHeader, token: auth.user.token)
+        } catch { }
+    }
+
+    func loadStudyRooms(kindId: Int, date: String) async {
+        isLoadingStudyRooms = true
+        defer { isLoadingStudyRooms = false }
+        do {
+            let auth = try await ensureSession()
+            studyRooms = try await client.fetchStudyRooms(kindId: kindId, date: date, cookieHeader: auth.cookieHeader, token: auth.user.token)
+        } catch { setNotice(error.localizedDescription, error: true) }
+    }
+
+    func searchMembers(keyword: String) async throws -> [LibraryMemberCandidate] {
+        let auth = try await ensureSession()
+        return try await client.searchMembers(keyword: keyword, cookieHeader: auth.cookieHeader, token: auth.user.token)
+    }
+
+    func addCompanion(_ member: LibraryMemberCandidate) {
+        guard !companions.contains(where: { $0.accNo == member.accNo }) else { return }
+        companions.append(LibraryCompanion(accNo: member.accNo, logonName: member.logonName, trueName: member.trueName))
+        persist()
+    }
+
+    func removeCompanion(accNo: Int) { companions.removeAll { $0.accNo == accNo }; persist() }
+    func toggleFavoriteSeat(roomId: Int, devId: Int) {
+        let key = "\(roomId):\(devId)"
+        if !favoriteSeatKeys.insert(key).inserted { favoriteSeatKeys.remove(key) }
+        persist()
+    }
+    func isFavoriteSeat(roomId: Int, devId: Int) -> Bool { favoriteSeatKeys.contains("\(roomId):\(devId)") }
+
+    func bookSeatNow(roomId: Int, roomName: String, labName: String, date: String, startTime: String, endTime: String, candidateSeats: [LibrarySeatCandidate], allowSameRoomFallback: Bool, memo: String = "") async -> LibraryExecutionRecord {
+        let record = await executeSeat(roomId: roomId, roomName: roomName, labName: labName, date: date, startTime: startTime, endTime: endTime, candidates: candidateSeats, allowFallback: allowSameRoomFallback, memo: memo, planId: nil, publicKey: nil)
+        append(record)
+        return record
+    }
+
+    func scheduleSeatPlan(roomId: Int, roomName: String, labName: String, targetDate: String, startTime: String, endTime: String, candidateSeats: [LibrarySeatCandidate], allowSameRoomFallback: Bool, memo: String = "") throws -> LibraryPlan {
+        let plan = try newPlan(kind: .seat, targetDate: targetDate, startTime: startTime, endTime: endTime, roomId: roomId, roomName: roomName, labName: labName, candidateSeats: candidateSeats, allowSameRoomFallback: allowSameRoomFallback, memo: memo)
+        plans.append(plan); persist(); notifyPendingChange(); return plan
+    }
+
+    func bookStudyRoomNow(kindId: Int, room: LibraryStudyRoom, date: String, startTime: String, endTime: String, memberAccNos: [Int], memberNames: [String], theme: String, memo: String) async -> LibraryExecutionRecord {
+        let record = await executeStudyRoom(room: room, date: date, startTime: startTime, endTime: endTime, memberAccNos: memberAccNos, memberNames: memberNames, theme: theme, memo: memo, planId: nil)
+        append(record); return record
+    }
+
+    func scheduleStudyRoomPlan(kindId: Int, room: LibraryStudyRoom, targetDate: String, startTime: String, endTime: String, memberAccNos: [Int], memberNames: [String], theme: String, memo: String) throws -> LibraryPlan {
+        var plan = try newPlan(kind: .studyRoom, targetDate: targetDate, startTime: startTime, endTime: endTime, roomId: room.devId, roomName: room.roomName, labName: room.labName, candidateSeats: [], allowSameRoomFallback: false, memo: memo)
+        plan.studyKindId = kindId; plan.memberAccNos = memberAccNos; plan.memberNames = memberNames; plan.theme = theme
+        plans.append(plan); persist(); notifyPendingChange(); return plan
+    }
+
+    func cancelPlan(id: String) {
+        guard let index = plans.firstIndex(where: { $0.id == id }), plans[index].status == .scheduled || plans[index].status == .prewarming else { return }
+        plans[index].status = .cancelled; plans[index].statusMessage = "已取消"; persist(); notifyPendingChange()
+    }
+    func clearCompletedHistory() { records.removeAll(); persist() }
+    func refreshMyReservations() async {
+        do {
+            let auth = try await ensureSession()
+            let today = BeijingTime.todayString()
+            myReservations = try await client.fetchMyReservations(beginDate: today, endDate: today, cookieHeader: auth.cookieHeader, token: auth.user.token)
+        } catch { setNotice(error.localizedDescription, error: true) }
+    }
+    func endReservationEarly(uuid: String) async { await reservationAction(uuid: uuid, early: true) }
+    func cancelReservation(uuid: String) async { await reservationAction(uuid: uuid, early: false) }
+    func handleBecomeActive() { tickScheduler() }
+    func setNotice(_ text: String, error: Bool = false) { statusMessage = text; isError = error }
+
+    private func newPlan(kind: LibraryPlanKind, targetDate: String, startTime: String, endTime: String, roomId: Int, roomName: String, labName: String, candidateSeats: [LibrarySeatCandidate], allowSameRoomFallback: Bool, memo: String) throws -> LibraryPlan {
+        guard let opening = LibraryOpeningRule.openingDate(forTargetDate: targetDate) else { throw LibraryError.invalidResponse }
+        return LibraryPlan(id: UUID().uuidString, kind: kind, targetDate: targetDate, startTime: startTime, endTime: endTime, roomId: roomId, roomName: roomName, labName: labName, studyKindId: nil, candidateSeats: candidateSeats, memberAccNos: [], memberNames: [], theme: "", memo: memo, allowSameRoomFallback: allowSameRoomFallback, plannedOpeningAt: opening, status: .scheduled, statusMessage: "等待开放", createdAt: Date())
+    }
+
+    private func updateScheduler() {
+        guard autoStartScheduler else { return }
+        if hasPendingScheduledPlan {
+            guard timer == nil else { return }
+            timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.tickScheduler() }
+            }
+        } else { timer?.invalidate(); timer = nil }
+    }
+    private func tickScheduler() {
+        let now = Date().addingTimeInterval(serverClockOffsetSeconds)
+        for plan in plans where plan.status == .scheduled || plan.status == .prewarming {
+            let remaining = plan.plannedOpeningAt.timeIntervalSince(now)
+            if remaining <= 120 && plan.status == .scheduled { prewarm(planId: plan.id) }
+            if remaining <= -0.05 && !runningPlanIds.contains(plan.id) { run(planId: plan.id) }
+        }
+    }
+    private func prewarm(planId: String) {
+        guard let index = plans.firstIndex(where: { $0.id == planId }) else { return }
+        plans[index].status = .prewarming; plans[index].statusMessage = "正在预热"; persist(); notifyPendingChange()
+        Task {
+            guard await authProvider.refreshWebVPNSessionIfNeeded(), let auth = try? await ensureSession() else { return }
+            if let key = try? await client.fetchPublicKey(cookieHeader: auth.cookieHeader, token: auth.user.token) {
+                prefetchedKeys[planId] = key.key
+                if let date = key.serverDate { serverClockOffsetSeconds = min(30, max(-30, date.timeIntervalSinceNow)) }
+            }
+        }
+    }
+    private func run(planId: String) {
+        guard runningPlanIds.insert(planId).inserted, let index = plans.firstIndex(where: { $0.id == planId }) else { return }
+        plans[index].status = .running; plans[index].statusMessage = "执行中"; persist(); notifyPendingChange()
+        let plan = plans[index]
+        Task {
+            let record: LibraryExecutionRecord
+            if plan.kind == .seat {
+                record = await executeSeat(roomId: plan.roomId, roomName: plan.roomName, labName: plan.labName, date: plan.targetDate, startTime: plan.startTime, endTime: plan.endTime, candidates: plan.candidateSeats, allowFallback: plan.allowSameRoomFallback, memo: plan.memo, planId: plan.id, publicKey: prefetchedKeys[plan.id])
+            } else {
+                let room = await scheduledStudyRoom(for: plan)
+                if let room = room {
+                    record = await executeStudyRoom(room: room, date: plan.targetDate, startTime: plan.startTime, endTime: plan.endTime, memberAccNos: plan.memberAccNos, memberNames: plan.memberNames, theme: plan.theme, memo: plan.memo, planId: plan.id)
+                } else {
+                    record = makeRecord(planId: plan.id, kind: plan.kind, date: plan.targetDate, start: plan.startTime, end: plan.endTime, room: plan.roomName, assigned: "", success: false, message: "研讨间信息已失效")
+                }
+            }
+            append(record)
+            if let current = plans.firstIndex(where: { $0.id == planId }) { plans[current].status = record.success ? .completed : .failed; plans[current].statusMessage = record.message }
+            runningPlanIds.remove(planId); prefetchedKeys.removeValue(forKey: planId); persist(); notifyPendingChange()
+            await refreshMyReservations(); postNotification(record)
+        }
+    }
+
+    private func executeSeat(roomId: Int, roomName: String, labName: String, date: String, startTime: String, endTime: String, candidates: [LibrarySeatCandidate], allowFallback: Bool, memo: String, planId: String?, publicKey: LibraryPublicKey?) async -> LibraryExecutionRecord {
+        isSubmitting = true; defer { isSubmitting = false }
+        do {
+            let auth = try await ensureSession()
+            var key = publicKey
+            var tried = Set<Int>()
+            var lastConflict = "预约冲突"
+            for candidate in candidates {
+                tried.insert(candidate.devId)
+                do {
+                    if key == nil { key = try await client.fetchPublicKey(cookieHeader: auth.cookieHeader, token: auth.user.token).key }
+                    let response = try await client.reserveSeat(accNo: auth.user.accNo, devId: candidate.devId, beginTime: date + " " + startTime, endTime: date + " " + endTime, memo: memo, publicKey: key, cookieHeader: auth.cookieHeader, token: auth.user.token)
+                    return makeRecord(planId: planId, kind: .seat, date: date, start: startTime, end: endTime, room: roomName, assigned: candidate.devName, success: true, uuid: response.uuid, message: response.message, reason: "优先座位")
+                } catch let error as LibraryError where error.isRetryableSeatConflict { lastConflict = error.localizedDescription; key = nil }
+                catch { return makeRecord(planId: planId, kind: .seat, date: date, start: startTime, end: endTime, room: roomName, assigned: candidate.devName, success: false, message: error.localizedDescription) }
+            }
+            if allowFallback {
+                let fresh = try await client.fetchSeats(roomId: roomId, date: date, cookieHeader: auth.cookieHeader, token: auth.user.token)
+                let anchor = candidates.first
+                let fallback = LibraryOpeningRule.nearestFallbackSeats(from: fresh, excludingDevIds: tried, anchorX: anchor?.xPercent, anchorY: anchor?.yPercent, anchorName: anchor?.devName, beginTime: date + " " + startTime, endTime: date + " " + endTime)
+                for seat in fallback.prefix(4) {
+                    do {
+                        let response = try await client.reserveSeat(accNo: auth.user.accNo, devId: seat.devId, beginTime: date + " " + startTime, endTime: date + " " + endTime, memo: memo, publicKey: nil, cookieHeader: auth.cookieHeader, token: auth.user.token)
+                        return makeRecord(planId: planId, kind: .seat, date: date, start: startTime, end: endTime, room: roomName, assigned: seat.devName, success: true, uuid: response.uuid, message: response.message, fallback: true, reason: "同室最近空位")
+                    } catch let error as LibraryError where error.isRetryableSeatConflict { lastConflict = error.localizedDescription }
+                    catch { return makeRecord(planId: planId, kind: .seat, date: date, start: startTime, end: endTime, room: roomName, assigned: seat.devName, success: false, message: error.localizedDescription, fallback: true, reason: "同室最近空位") }
+                }
+            }
+            return makeRecord(planId: planId, kind: .seat, date: date, start: startTime, end: endTime, room: roomName, assigned: "", success: false, message: lastConflict)
+        } catch { return makeRecord(planId: planId, kind: .seat, date: date, start: startTime, end: endTime, room: roomName, assigned: "", success: false, message: error.localizedDescription) }
+    }
+
+    private func executeStudyRoom(room: LibraryStudyRoom, date: String, startTime: String, endTime: String, memberAccNos: [Int], memberNames: [String], theme: String, memo: String, planId: String?) async -> LibraryExecutionRecord {
+        isSubmitting = true; defer { isSubmitting = false }
+        do {
+            let auth = try await ensureSession()
+            let response = try await client.reserveStudyRoom(accNo: auth.user.accNo, memberAccNos: memberAccNos, devId: room.devId, beginTime: date + " " + startTime, endTime: date + " " + endTime, theme: theme, memo: memo, cookieHeader: auth.cookieHeader, token: auth.user.token)
+            return makeRecord(planId: planId, kind: .studyRoom, date: date, start: startTime, end: endTime, room: room.roomName, assigned: memberNames.joined(separator: "、"), success: true, uuid: response.uuid, message: response.message)
+        } catch { return makeRecord(planId: planId, kind: .studyRoom, date: date, start: startTime, end: endTime, room: room.roomName, assigned: memberNames.joined(separator: "、"), success: false, message: error.localizedDescription) }
+    }
+
+    private func scheduledStudyRoom(for plan: LibraryPlan) async -> LibraryStudyRoom? {
+        if let room = studyRooms.first(where: { $0.devId == plan.roomId }) { return room }
+        guard let kindId = plan.studyKindId, let auth = try? await ensureSession(),
+              let rooms = try? await client.fetchStudyRooms(kindId: kindId, date: plan.targetDate, cookieHeader: auth.cookieHeader, token: auth.user.token) else { return nil }
+        return rooms.first { $0.devId == plan.roomId }
+    }
+
+    private func makeRecord(planId: String?, kind: LibraryPlanKind, date: String, start: String, end: String, room: String, assigned: String, success: Bool, uuid: String? = nil, message: String, fallback: Bool = false, reason: String = "") -> LibraryExecutionRecord {
+        LibraryExecutionRecord(id: UUID().uuidString, planId: planId, kind: kind, targetDate: date, timeRange: "\(start)-\(end)", roomName: room, assignedName: assigned, fallbackUsed: fallback, selectionReason: reason, success: success, resvUUID: uuid, message: message, createdAt: Date())
+    }
+    private func append(_ record: LibraryExecutionRecord) { records.append(record); records = Array(records.suffix(100)); persist(); setNotice(record.message, error: !record.success); postNotification(record) }
+    private func postNotification(_ record: LibraryExecutionRecord) {
+        guard enableNotifications else { return }
+        let content = UNMutableNotificationContent(); content.title = record.success ? "图书馆预约成功" : "图书馆预约失败"; content.body = record.message; content.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: record.id, content: content, trigger: nil))
+    }
+    private func reservationAction(uuid: String, early: Bool) async {
+        do {
+            let auth = try await ensureSession()
+            if early { try await client.endReservationEarly(uuid: uuid, cookieHeader: auth.cookieHeader, token: auth.user.token) }
+            else { try await client.cancelReservation(uuid: uuid, cookieHeader: auth.cookieHeader, token: auth.user.token) }
+            await refreshMyReservations()
+        } catch { setNotice(error.localizedDescription, error: true) }
+    }
+    private func persist() {
+        let state = PersistedState(plans: plans, records: Array(records.suffix(100)), favoriteSeatKeys: favoriteSeatKeys, companions: companions)
+        do {
+            try FileManager.default.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(state).write(to: stateURL, options: .atomic)
+        } catch { setNotice("本地状态保存失败", error: true) }
+    }
+    private func notifyPendingChange() {
+        let changed = previousPendingState != hasPendingScheduledPlan
+        previousPendingState = hasPendingScheduledPlan
+        updateScheduler()
+        if changed { onKeepAliveDemandChanged?() }
+    }
+}

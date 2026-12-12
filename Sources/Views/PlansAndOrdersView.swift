@@ -2,6 +2,7 @@ import SwiftUI
 
 struct PlansAndOrdersView: View {
     @EnvironmentObject private var store: BookingStore
+    @EnvironmentObject private var libraryStore: LibraryStore
     @Binding var paymentSheetItem: PaymentSheetPayload?
 
     @State private var showClearHistoryConfirm = false
@@ -13,6 +14,31 @@ struct PlansAndOrdersView: View {
 
     private var historyPlans: [BookingPlan] {
         Array(store.plans.filter { $0.status != .scheduled && $0.status != .running }.prefix(15))
+    }
+
+    private var activeLibraryPlans: [LibraryPlan] {
+        libraryStore.plans.filter { [.scheduled, .prewarming, .running].contains($0.status) }
+    }
+
+    private var historyLibraryPlans: [LibraryPlan] {
+        Array(
+            libraryStore.plans
+                .filter { ![.scheduled, .prewarming, .running].contains($0.status) }
+                .sorted { $0.createdAt > $1.createdAt }
+                .prefix(15)
+        )
+    }
+
+    private var orderedLibraryPlans: [LibraryPlan] {
+        activeLibraryPlans + historyLibraryPlans
+    }
+
+    private var recentLibraryRecords: [LibraryExecutionRecord] {
+        Array(libraryStore.records.reversed().prefix(20))
+    }
+
+    private var hasClearableAnyHistory: Bool {
+        store.hasClearableHistory || !libraryStore.records.isEmpty
     }
 
     var body: some View {
@@ -35,51 +61,26 @@ struct PlansAndOrdersView: View {
                     }
                 }
 
-                Section(activePlans.isEmpty ? "待执行计划" : "待执行计划（\(activePlans.count)）") {
-                    if activePlans.isEmpty {
-                        EmptyStateRow(
-                            icon: "calendar.badge.clock",
-                            title: "暂无待执行计划",
-                            subtitle: "在「预约」页保存计划后会显示在这里"
+                if !libraryStore.statusMessage.isEmpty {
+                    Section {
+                        NoticeBanner(
+                            message: libraryStore.statusMessage,
+                            isError: libraryStore.isError
                         )
-                    } else {
-                        ForEach(activePlans) { plan in
-                            planRow(plan)
-                        }
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
                     }
                 }
 
-                Section(store.tasks.isEmpty ? "订单与支付" : "订单与支付（\(store.tasks.count)）") {
-                    if store.tasks.isEmpty {
-                        EmptyStateRow(
-                            icon: "ticket",
-                            title: "暂无订单记录",
-                            subtitle: "计划执行后将在此展示订单与支付入口"
-                        )
-                    } else {
-                        ForEach(store.tasks) { task in
-                            taskRow(task)
-                        }
-                    }
-                }
-
-                Section(historyPlans.isEmpty ? "历史计划" : "历史计划（\(historyPlans.count)）") {
-                    if historyPlans.isEmpty {
-                        EmptyStateRow(
-                            icon: "clock.arrow.circlepath",
-                            title: "暂无历史计划",
-                            subtitle: "已完成、失败或取消的计划会显示在这里"
-                        )
-                    } else {
-                        ForEach(historyPlans) { plan in
-                            planRow(plan)
-                        }
-                    }
-                }
+                shuttleActivePlansSection
+                shuttleOrdersSection
+                libraryPlansSection
+                libraryRecordsSection
+                shuttleHistoryPlansSection
             }
             .navigationTitle("计划与订单")
             .toolbar {
-                if store.hasClearableHistory {
+                if hasClearableAnyHistory {
                     ToolbarItem(placement: .navigationBarTrailing) {
                         Button("清理历史") {
                             showClearHistoryConfirm = true
@@ -93,10 +94,7 @@ struct PlansAndOrdersView: View {
                 titleVisibility: .visible
             ) {
                 Button("清理历史", role: .destructive) {
-                    let removed = store.clearHistory()
-                    if removed > 0 {
-                        store.setNotice("已清理 \(removed) 条历史记录")
-                    }
+                    clearAllHistory()
                 }
                 Button("取消", role: .cancel) {}
             } message: {
@@ -117,6 +115,112 @@ struct PlansAndOrdersView: View {
             }
         }
     }
+
+    // MARK: - Sections
+
+    private var shuttleActivePlansSection: some View {
+        Section(activePlans.isEmpty ? "班车待执行计划" : "班车待执行计划（\(activePlans.count)）") {
+            if activePlans.isEmpty {
+                EmptyStateRow(
+                    icon: "calendar.badge.clock",
+                    title: "暂无班车待执行计划",
+                    subtitle: "在「班车」页保存计划后会显示在这里"
+                )
+            } else {
+                ForEach(activePlans) { plan in
+                    planRow(plan)
+                }
+            }
+        }
+    }
+
+    private var shuttleOrdersSection: some View {
+        Section(store.tasks.isEmpty ? "班车订单与支付" : "班车订单与支付（\(store.tasks.count)）") {
+            if store.tasks.isEmpty {
+                EmptyStateRow(
+                    icon: "ticket",
+                    title: "暂无订单记录",
+                    subtitle: "计划执行后将在此展示订单与支付入口"
+                )
+            } else {
+                ForEach(store.tasks) { task in
+                    taskRow(task)
+                }
+            }
+        }
+    }
+
+    private var libraryPlansSection: some View {
+        Section(orderedLibraryPlans.isEmpty ? "图书馆抢座计划" : "图书馆抢座计划（\(orderedLibraryPlans.count)）") {
+            if orderedLibraryPlans.isEmpty {
+                EmptyStateRow(
+                    icon: "books.vertical",
+                    title: "暂无图书馆抢座计划",
+                    subtitle: "在「图书馆」页保存 0 点抢座计划后会显示在这里"
+                )
+            } else {
+                ForEach(orderedLibraryPlans) { plan in
+                    libraryPlanRow(plan)
+                }
+            }
+        }
+    }
+
+    private var libraryRecordsSection: some View {
+        Section {
+            if recentLibraryRecords.isEmpty {
+                EmptyStateRow(
+                    icon: "clock.badge.checkmark",
+                    title: "暂无图书馆预约记录",
+                    subtitle: "提交座位或研讨间预约后会显示在这里"
+                )
+            } else {
+                ForEach(recentLibraryRecords) { record in
+                    libraryRecordRow(record)
+                }
+
+                Button("清空图书馆记录", role: .destructive) {
+                    libraryStore.clearCompletedHistory()
+                    libraryStore.setNotice("图书馆预约记录已清空")
+                }
+                .font(.footnote.weight(.medium))
+            }
+        } header: {
+            Text(recentLibraryRecords.isEmpty ? "图书馆预约记录" : "图书馆预约记录（\(recentLibraryRecords.count)）")
+        }
+    }
+
+    private var shuttleHistoryPlansSection: some View {
+        Section(historyPlans.isEmpty ? "班车历史计划" : "班车历史计划（\(historyPlans.count)）") {
+            if historyPlans.isEmpty {
+                EmptyStateRow(
+                    icon: "clock.arrow.circlepath",
+                    title: "暂无历史计划",
+                    subtitle: "已完成、失败或取消的计划会显示在这里"
+                )
+            } else {
+                ForEach(historyPlans) { plan in
+                    planRow(plan)
+                }
+            }
+        }
+    }
+
+    // MARK: - Actions
+
+    private func clearAllHistory() {
+        let removedShuttle = store.clearHistory()
+        let removedLibrary = libraryStore.records.count
+        if removedLibrary > 0 {
+            libraryStore.clearCompletedHistory()
+        }
+        let total = removedShuttle + removedLibrary
+        if total > 0 {
+            store.setNotice("已清理 \(total) 条历史记录")
+        }
+    }
+
+    // MARK: - Shuttle Rows
 
     @ViewBuilder
     private func planRow(_ plan: BookingPlan) -> some View {
@@ -285,6 +389,128 @@ struct PlansAndOrdersView: View {
                 }
             }
         }
+    }
+
+    // MARK: - Library Rows
+
+    @ViewBuilder
+    private func libraryPlanRow(_ plan: LibraryPlan) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 8) {
+                Text(libraryPlanTitle(plan))
+                    .font(.subheadline.weight(.semibold))
+                Spacer(minLength: 0)
+                StatusBadge(
+                    text: AppTheme.libraryStatusLabel(plan.status),
+                    tone: AppTheme.libraryTone(plan.status)
+                )
+            }
+
+            Text(libraryPlanSubtitle(plan))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if plan.status == .scheduled || plan.status == .prewarming {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    HStack(spacing: 6) {
+                        Image(systemName: "clock.fill")
+                            .font(.caption2)
+                            .foregroundStyle(AppTheme.accent)
+                        Text(BeijingTime.formatCountdown(to: plan.plannedOpeningAt, now: context.date))
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(AppTheme.accent)
+                        Spacer(minLength: 0)
+                        Text("开放 \(BeijingTime.formatDateTime(plan.plannedOpeningAt))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                Text("开放时间：\(BeijingTime.formatDateTime(plan.plannedOpeningAt))")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            if !plan.statusMessage.isEmpty && (plan.status == .failed || plan.status == .completed) {
+                Text(plan.statusMessage)
+                    .font(.caption)
+                    .foregroundStyle(plan.status == .failed ? AppTheme.danger : .secondary)
+            }
+
+            if plan.status == .scheduled || plan.status == .prewarming {
+                Button("取消计划", role: .destructive) {
+                    libraryStore.cancelPlan(id: plan.id)
+                }
+                .font(.caption.weight(.medium))
+                .buttonStyle(.borderless)
+                .padding(.top, 2)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private func libraryRecordRow(_ record: LibraryExecutionRecord) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .center, spacing: 6) {
+                Text(libraryRecordTitle(record))
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                if record.fallbackUsed {
+                    StatusBadge(text: "已退阶", tone: .warning)
+                }
+                Spacer(minLength: 0)
+                StatusBadge(
+                    text: record.success ? "成功" : "失败",
+                    tone: record.success ? .success : .danger
+                )
+            }
+
+            Text("\(record.targetDate) \(record.timeRange) · \(BeijingTime.formatDateTime(record.createdAt))")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            if !record.message.isEmpty {
+                Text(record.message)
+                    .font(.caption)
+                    .foregroundStyle(record.success ? .secondary : AppTheme.danger)
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    // MARK: - Formatting Helpers
+
+    private func libraryPlanTitle(_ plan: LibraryPlan) -> String {
+        if plan.kind == .studyRoom {
+            return "研讨间 · \(plan.roomName)"
+        }
+        return plan.labName.isEmpty ? plan.roomName : "\(plan.labName) · \(plan.roomName)"
+    }
+
+    private func libraryPlanSubtitle(_ plan: LibraryPlan) -> String {
+        var parts = ["\(plan.targetDate) \(plan.startTime)-\(plan.endTime)"]
+        if plan.kind == .seat {
+            let names = plan.candidateSeats.prefix(3).map(\.devName).joined(separator: "、")
+            if !names.isEmpty {
+                let extra = plan.candidateSeats.count > 3 ? "等\(plan.candidateSeats.count)座" : ""
+                parts.append("候选 \(names)\(extra)")
+            }
+            if plan.allowSameRoomFallback {
+                parts.append("支持同室退阶")
+            }
+        } else if !plan.memberNames.isEmpty {
+            parts.append("同行 \(plan.memberNames.joined(separator: "、"))")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func libraryRecordTitle(_ record: LibraryExecutionRecord) -> String {
+        let prefix = record.kind == .studyRoom ? "研讨间" : "座位"
+        if record.assignedName.isEmpty {
+            return "\(prefix) · \(record.roomName)"
+        }
+        return "\(record.roomName) · \(record.assignedName)"
     }
 
     private func seatSummary(for plan: BookingPlan) -> String {

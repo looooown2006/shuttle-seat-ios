@@ -1,38 +1,45 @@
-# Shuttle Seat iOS（独立运行版，完全脱离电脑）
+# 北中医工作台 iOS（ShuttleSeat）
 
-纯 SwiftUI 实现的 iOS 16+ 班车预约客户端，零第三方依赖，内置：
+纯 SwiftUI 实现的 iOS 16+ 校园工作台客户端，零第三方依赖。应用显示名称已升级为 **北中医工作台**，同时保留原 `PRODUCT_BUNDLE_IDENTIFIER`（`com.shuttleseat.ios`），**SideStore / AltStore 直接覆盖安装即可保留 Keychain 中已保存的会话、入校资料与预约订单**。
 
-- **免扩展隔离登录**：`WKWebView` + `WKWebsiteDataStore.nonPersistent()`，A/B 双账号互不串号，登录成功后自动读取官方 Cookie 加密存入 iOS Keychain；同时支持手动粘贴 Cookie / `sid`。
-- **完整官方协议对齐**：
-  - 路线/班次/实时座位查询（`bookable == 1` 可选，`2` 已占）
-  - 北京时间发车前 20 分钟开放、提前 5 秒预检、开放后 250ms 轮询等待官方 `OPEN`
-  - 自动选座回退顺序：固定优先 `21/22` → `1/2` → 可拖拽排序的靠窗/靠过道/靠车门/靠安全出口/随机空座；下单座位冲突自动刷新回退
-  - 单账号 / 双账号顺序提交（不同 `seat_seq`），不并发抢座
-- **手机端直接支付交接**：确认后在内置 `WKWebView` 以 POST 方式提交 `partnerid` / `jsonData` / `sign` 到 `pay.bucm.edu.cn`，自动拦截 `weixin://` / `alipay://` 拉起本机微信或支付宝手动付款（绝不自动支付）。
-- **前台防锁屏与提前提醒**：存在待执行计划时自动开启防锁屏常亮，并在开放前 3 分钟推送本地通知提醒打开 App。
+## 5-Tab 架构
 
-> **iOS 系统限制说明**：iOS 切后台约 30 秒后会挂起进程，无法在熄屏后台做毫秒级定时轮询。收到开放前 3 分钟通知后，打开本 App 保持亮屏等待即可。
+1. **工作台**（`工作台`）：一键预约入校主卡、今日动态与快捷入口（班车 / 图书馆 / 计划与订单）、校园服务统一健康检测（WebVPN、班车官方、图书馆、办事大厅入校、支付中转、后台保活）。
+2. **班车**（`班车`）：A/B 双账号免扩展隔离登录、路线/班次/实时座位查询、发车前 20 分钟定时抢座（提前 5 秒预检 + 250ms 轮询）、自动选座回退（`21/22` → `1/2` → 可排序偏好）、单/双账号顺序提交，以及内置 `WKWebView` + `pay.bucm.edu.cn` 手动支付交接（拉起本机微信/支付宝，绝不自动支付）。
+3. **图书馆**（`图书馆`）：
+   - **官方平面图与多区选座**：支持 2–5 层共 16 个区域的官方平面图缩放点选、列表筛选、收藏座位与当日占用时间轴。
+   - **研讨间与同行人**：支持研讨间 / 静音仓 / 朗读亭预约，以及同行人搜索与常用联系人管理。
+   - **北京时间 00:00 抢座与自动退阶**：支持次日/后天未开放时段的 `00:00` 定时计划（复用全局后台保活引擎），首选座被占时自动按同区最近距离与偏好列表退阶补位。
+4. **计划与订单**（`计划与订单`）：统一管理班车待执行计划、待支付/历史班车订单，以及图书馆 00:00 抢座计划与历史执行记录。
+5. **设置**（`设置`）：统一账号与凭证中心（WebVPN、访客会话、班车 A/B 账号）、后台防熄屏保活开关、默认选座偏好排序、支付中转服务配置与连通性测试。
+
+## 统一认证与核心模块
+
+- **WebVPN 统一认证**（`Sources/WebVPN/`）：支持 CAS 微信/企业微信扫码登录与隔离 `WKWebView` 网页登录，会话加密存入 Keychain，前台每 5 分钟自动保活刷新。
+- **图书馆系统**（`Sources/Library/`）：内置 RSA-1024 + AES-128-CBC（ZeroPadding）官方加密协议、平面图坐标解析、占用冲突检测与同区就近退阶算法。
+- **入校预约与快捷指令**（`Sources/CampusEntry/`）：对接办事大厅入校申请（`app_id=177`），支持直连与 WebVPN 自动回退、防同日同校区重复提交、多套入校资料 Keychain 加密存储；内置 Apple Shortcuts（`AppIntents`）「到达校园自动预约」自动化及 URL Scheme 兜底触发（`shuttleseat://campus-entry/book?campus=和平街`）。
+
+> **iOS 系统限制说明**：存在待执行定时计划（班车发车前抢座或图书馆 00:00 抢座）时，建议开启应用内「后台防熄屏保活」并保持 App 在前台或锁屏前处于激活状态，避免系统挂起进程。
+
+## 测试矩阵（XCTest，共 51 项零网络单元测试）
+
+| 测试文件 | 用例数 | 覆盖范围 |
+|---|---|---|
+| `Tests/ShuttleSeatTests.swift` | 25 | 班车 `sid`/Cookie 解析、网关协议、座位排名与冲突回退、北京时间开放规则、双账号防重/顺序提交、本地/中转支付交接、服务健康检查 |
+| `Tests/WebVPNTests.swift` | 9 | `WebVPNURLRewriter.encryptHost`（HAR 精确向量校验）、`proxyURL` 端口与参数校验、Cookie 合并、可信域名校验、`WebVPNStore` Keychain 存取与登出 |
+| `Tests/LibraryCryptoAndRulesTests.swift` | 9 | `LibraryCrypto`（AES-128-CBC ZeroPadding、HAR RSA-1024 SPKI 公钥加密）、`LibraryOpeningRule`（北京时间前一日 `00:00`）、座位坐标解析、时间窗可用性、最近退阶排序 |
+| `Tests/CampusEntryAndLibraryStoreTests.swift` | 8 | `CampusEntryClient` 表单与 Multipart 构建、多档案 Keychain 隔离（不落盘 PII）、同日防重复、`shuttleseat://` 深链解析、`LibraryClient` HTTP 日期/可重试冲突判定、`LibraryStore` 定时计划与保活联动 |
 
 ## 在 Windows 上零 Mac 云端打包 `.ipa`（GitHub Actions）
 
-1. 在 GitHub 新建一个仓库（**私有仓库即可**）。
-2. 在本目录 `F:\shuttle-seat-ios` 执行：
+工作流 `.github/workflows/build-ios-ipa.yml` 会在每次推送到 `main`/`master` 或手动触发时自动执行：
+`xcodegen generate` → iOS 模拟器 `ShuttleSeat` XCTest 门禁 → Release `iphoneos`（`arm64`）无签名编译 → 打包上传 `ShuttleSeat-unsigned.ipa`（产物名 `ShuttleSeat-iOS-IPA`）。
 
-```powershell
-git init
-git add .
-git commit -m "init ios shuttle seat app"
-git branch -M main
-git remote add origin https://github.com/<你的用户名>/<你的仓库名>.git
-git push -u origin main
-```
+1. 推送代码到 GitHub 私有仓库 `main` 分支，等待 Actions 中 `Build iOS IPA` 完成。
+2. 下载 `ShuttleSeat-iOS-IPA` 并解压得到 `ShuttleSeat-unsigned.ipa`。
+3. 使用 **SideStore / AltStore**（推荐，同 Bundle ID `com.shuttleseat.ios` 直接覆盖升级，保留全部 Keychain 数据）或 Sideloadly 签名安装到 iPhone。
 
-3. 打开 GitHub 仓库 → **Actions** → 等待 `Build iOS IPA`（约 2~3 分钟）完成 → 下载产物 `ShuttleSeat-iOS-IPA`，解压得到 `ShuttleSeat-unsigned.ipa`。
-4. 安装到 iPhone：
-   - **SideStore / AltStore**（推荐）：直接导入 `.ipa` 使用免费 Apple ID 签名安装（SideStore 支持手机 Wi-Fi 7 天内一键续签，无需连电脑）。
-   - **Sideloadly / 个人签名证书**：选择 `ShuttleSeat-unsigned.ipa` 签名安装即可。
-
-## 有 Mac 本地编译
+## Mac 本地编译与测试
 
 ```bash
 brew install xcodegen

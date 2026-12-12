@@ -37,6 +37,7 @@ final class BookingStore: ObservableObject {
         }
     }
     @Published var isBackgroundKeepAliveRunning: Bool = false
+    @Published private(set) var externalKeepAliveNeeded: Bool = false
     @Published var serviceHealth = ServiceHealthSnapshot()
     @Published var isCheckingServices: Bool = false
     @Published var paymentRelayURL: String {
@@ -558,16 +559,23 @@ final class BookingStore: ObservableObject {
         }
     }
 
+    func setExternalKeepAliveNeeded(_ needed: Bool) {
+        guard externalKeepAliveNeeded != needed else { return }
+        externalKeepAliveNeeded = needed
+        updateIdleTimer()
+    }
+
     func updateIdleTimer() {
         let now = Date()
         if let until = handoffKeepAliveUntil, until <= now {
             handoffKeepAliveUntil = nil
         }
         let hasActivePlan = plans.contains { $0.status == .scheduled || $0.status == .running }
+        let needsKeepAlive = hasActivePlan || externalKeepAliveNeeded
         let hasActiveHandoff = handoffKeepAliveUntil != nil
-        UIApplication.shared.isIdleTimerDisabled = hasActivePlan
-        isKeepingAwake = hasActivePlan
-        if enableBackgroundAudio && ((backgroundKeepAliveEnabled && hasActivePlan) || hasActiveHandoff) {
+        UIApplication.shared.isIdleTimerDisabled = needsKeepAlive
+        isKeepingAwake = needsKeepAlive
+        if enableBackgroundAudio && ((backgroundKeepAliveEnabled && needsKeepAlive) || hasActiveHandoff) {
             keepAlive.start()
         } else {
             keepAlive.stop()

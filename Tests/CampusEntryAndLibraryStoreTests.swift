@@ -1,0 +1,578 @@
+import Foundation
+import XCTest
+@testable import ShuttleSeat
+
+private final class MockStoreVault: VaultStorage {
+    private var storage: [String: Data] = [:]
+
+    func save<T: Encodable>(_ value: T, key: String) throws {
+        storage[key] = try JSONEncoder().encode(value)
+    }
+
+    func load<T: Decodable>(_ type: T.Type, key: String) -> T? {
+        guard let data = storage[key] else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
+    }
+
+    func delete(key: String) {
+        storage.removeValue(forKey: key)
+    }
+
+    func hasValue(forKey key: String) -> Bool {
+        return storage[key] != nil
+    }
+}
+
+@MainActor
+private final class MockWebVPNAuth: WebVPNAuthProviding {
+    var webVPNSession: WebVPNSession?
+    var visitorSession: CampusVisitorSession?
+    var refreshResult = true
+
+    var isWebVPNAuthenticated: Bool { webVPNSession != nil }
+    var isVisitorAuthenticated: Bool { visitorSession != nil }
+
+    func refreshWebVPNSessionIfNeeded() async -> Bool {
+        return refreshResult && webVPNSession != nil
+    }
+
+    func updateWebVPNCookieIfRefreshed(_ newCookieHeader: String) {
+        guard var session = webVPNSession else { return }
+        session.cookieHeader = newCookieHeader
+        webVPNSession = session
+    }
+
+    func saveVisitorSession(_ session: CampusVisitorSession) {
+        visitorSession = session
+    }
+}
+
+private final class MockCampusURLProtocol: URLProtocol {
+    static var handler: ((URLRequest) throws -> (Int, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler, let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        do {
+            let (status, data) = try handler(request)
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: status,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json; charset=utf-8"]
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+final class CampusEntryAndLibraryStoreTests: XCTestCase {
+    private var tempDir: URL!
+    private static let debounceKey = "campus_entry_auto_debounce"
+
+    override func setUpWithError() throws {
+        tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("campus-library-tests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        MockCampusURLProtocol.handler = nil
+        UserDefaults.standard.removeObject(forKey: Self.debounceKey)
+    }
+
+    override func tearDownWithError() throws {
+        MockCampusURLProtocol.handler = nil
+        UserDefaults.standard.removeObject(forKey: Self.debounceKey)
+        if let tempDir = tempDir {
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+    }
+
+    private func makeMockCampusClient() -> CampusEntryClient {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.protocolClasses = [MockCampusURLProtocol.self]
+        return CampusEntryClient(session: URLSession(configuration: config))
+    }
+
+    private func jsonData(_ object: Any) -> Data {
+        return try! JSONSerialization.data(withJSONObject: object)
+    }
+
+    // MARK: - 1. CampusEntryClient Form & Multipart
+
+    func testBuildFormDataJSONKeysOverridesPrefillFallbackAndValidation() throws {
+        let startData = CampusEntryStartData(
+            formId: "260",
+            departmentId: 42,
+            departmentName: "信息中心",
+            name: "预填姓名",
+            idCardType: "身份证",
+            idCard: "110101199901011234",
+            mobile: "13800138000",
+            genderOptions: CampusEntryFormOption.fallbackGenderOptions,
+            campusOptions: CampusEntryFormOption.fallbackCampusOptions
+        )
+
+        let overrideProfile = CampusEntryProfile(
+            id: "p-1",
+            label: "本人",
+            name: "张三",
+            idCardType: "护照",
+            idCard: "E12345678",
+            mobile: "13900139000",
+            genderValue: "2",
+            campus: .liangxiang,
+            licensePlate: "京A12345",
+            reason: "学术交流",
+            isDefault: true
+        )
+
+        let start = Date(timeIntervalSince1970: 1_797_091_200) // 2026-12-12T16:00:00Z
+        let end = start.addingTimeInterval(24 * 3600)
+        let jsonString = try CampusEntryClient.buildFormDataJSON(
+            startData: startData,
+            profile: overrideProfile,
+            campus: .hepingjie,
+            startDate: start,
+            endDate: end
+        )
+        let root = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(jsonString.utf8)) as? [String: Any]
+        )
+        let form = try XCTUnwrap(root["260"] as? [String: Any])
+        XCTAssertEqual(form["User_5"] as? String, "张三")
+        XCTAssertEqual(form["User_46"] as? String, "护照")
+        XCTAssertEqual(form["User_7"] as? String, "E12345678")
+        XCTAssertEqual(form["User_12"] as? String, "13900139000")
+        XCTAssertEqual(form["Input_13"] as? String, "京A12345")
+        XCTAssertEqual(form["Input_17"] as? String, "学术交流")
+        XCTAssertEqual((form["RepeatTable_22"] as? [Any])?.count, 0)
+
+        let radio = try XCTUnwrap(form["Radio_10"] as? [String: Any])
+        XCTAssertEqual(radio["value"] as? String, "2")
+        XCTAssertEqual(radio["defaultChecked"] as? Bool, true)
+
+        let checkbox = try XCTUnwrap(form["Checkbox_15"] as? [[String: Any]])
+        XCTAssertEqual(checkbox.count, 1)
+        XCTAssertEqual(checkbox.first?["value"] as? String, "2")
+
+        let rangeNumbers = try XCTUnwrap(form["CalendarRange_20"] as? [NSNumber])
+        let range = rangeNumbers.map { $0.int64Value }
+        XCTAssertEqual(range, [1_797_091_200_000, 1_797_177_600_000])
+        XCTAssertEqual(String(range[0]).count, 13)
+        XCTAssertEqual(String(range[1]).count, 13)
+
+        // Fallback to startData prefill when profile fields are blank, and custom dynamic formId.
+        var customStartData = startData
+        customStartData.formId = "315"
+        let blankProfile = CampusEntryProfile(
+            id: "p-2",
+            label: "空字段",
+            name: "  ",
+            idCardType: "",
+            idCard: "",
+            mobile: "",
+            genderValue: "1",
+            campus: .wangjing,
+            licensePlate: "",
+            reason: "入校办事"
+        )
+        let fallbackJSON = try CampusEntryClient.buildFormDataJSON(
+            startData: customStartData,
+            profile: blankProfile,
+            campus: .wangjing,
+            startDate: start,
+            endDate: end
+        )
+        let fallbackRoot = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(fallbackJSON.utf8)) as? [String: Any]
+        )
+        let fallbackForm = try XCTUnwrap(fallbackRoot["315"] as? [String: Any])
+        XCTAssertEqual(fallbackForm["User_5"] as? String, "预填姓名")
+        XCTAssertEqual(fallbackForm["User_46"] as? String, "身份证")
+        XCTAssertEqual(fallbackForm["User_7"] as? String, "110101199901011234")
+        XCTAssertEqual(fallbackForm["User_12"] as? String, "13800138000")
+
+        // Invalid date range throws invalidDateRange.
+        XCTAssertThrowsError(try CampusEntryClient.buildFormDataJSON(
+            startData: startData,
+            profile: overrideProfile,
+            campus: .hepingjie,
+            startDate: start,
+            endDate: start
+        )) { error in
+            guard case CampusEntryError.invalidDateRange = error else {
+                XCTFail("Expected invalidDateRange, got \(error)")
+                return
+            }
+        }
+        XCTAssertThrowsError(try CampusEntryClient.buildFormDataJSON(
+            startData: startData,
+            profile: overrideProfile,
+            campus: .hepingjie,
+            startDate: Date(timeIntervalSince1970: 100),
+            endDate: end
+        )) { error in
+            guard case CampusEntryError.invalidDateRange = error else {
+                XCTFail("Expected invalidDateRange, got \(error)")
+                return
+            }
+        }
+    }
+
+    func testBuildMultipartBodyFormat() {
+        let boundary = "CampusEntry-TestBoundary"
+        let saveBody = CampusEntryClient.buildMultipartBody(
+            fields: [
+                ("app_id", "177"),
+                ("department_id", "42"),
+                ("form_data", "{\"260\":{}}"),
+                ("load_id[]", "0")
+            ],
+            boundary: boundary
+        )
+        let saveText = String(decoding: saveBody, as: UTF8.self)
+        XCTAssertTrue(saveText.contains("--\(boundary)\r\nContent-Disposition: form-data; name=\"app_id\"\r\n\r\n177\r\n"))
+        XCTAssertTrue(saveText.contains("name=\"department_id\"\r\n\r\n42\r\n"))
+        XCTAssertTrue(saveText.contains("name=\"form_data\"\r\n\r\n{\"260\":{}}\r\n"))
+        XCTAssertTrue(saveText.contains("name=\"load_id[]\"\r\n\r\n0\r\n"))
+        XCTAssertTrue(saveText.hasSuffix("--\(boundary)--\r\n"))
+
+        let startBody = CampusEntryClient.buildMultipartBody(
+            fields: [("sess_id", "sess-123"), ("data", "{}")],
+            boundary: boundary
+        )
+        let startText = String(decoding: startBody, as: UTF8.self)
+        XCTAssertTrue(startText.contains("name=\"sess_id\"\r\n\r\nsess-123\r\n"))
+        XCTAssertTrue(startText.contains("name=\"data\"\r\n\r\n{}\r\n"))
+    }
+
+    // MARK: - 2. CampusEntryStore
+
+    @MainActor
+    func testCampusEntryStoreProfileCRUDAndKeychainIsolation() {
+        let vault = MockStoreVault()
+        let auth = MockWebVPNAuth()
+        let store = CampusEntryStore(
+            authProvider: auth,
+            client: makeMockCampusClient(),
+            vault: vault,
+            stateDirectory: tempDir,
+            registerBridge: false
+        )
+
+        let p1 = CampusEntryProfile(
+            id: "prof-1",
+            label: "个人",
+            name: "测试用户A",
+            idCard: "11010119990101001X",
+            mobile: "13800000001",
+            campus: .liangxiang,
+            isDefault: false
+        )
+        store.upsertProfile(p1)
+        XCTAssertEqual(store.profiles.count, 1)
+        XCTAssertEqual(store.defaultProfile?.id, "prof-1")
+        XCTAssertTrue(store.profiles[0].isDefault)
+        XCTAssertTrue(vault.hasValue(forKey: "campus_entry:profiles"))
+
+        let p2 = CampusEntryProfile(
+            id: "prof-2",
+            label: "家属",
+            name: "测试用户B",
+            idCard: "110101199901010028",
+            mobile: "13800000002",
+            campus: .hepingjie,
+            isDefault: true
+        )
+        store.upsertProfile(p2)
+        XCTAssertEqual(store.profiles.count, 2)
+        XCTAssertEqual(store.defaultProfile?.id, "prof-2")
+        XCTAssertFalse(store.profiles.first(where: { $0.id == "prof-1" })?.isDefault ?? true)
+
+        store.setDefaultProfile(id: "prof-1")
+        XCTAssertEqual(store.defaultProfile?.id, "prof-1")
+
+        store.deleteProfile(id: "prof-1")
+        XCTAssertEqual(store.profiles.count, 1)
+        XCTAssertEqual(store.defaultProfile?.id, "prof-2")
+
+        let reloaded = CampusEntryStore(
+            authProvider: auth,
+            client: makeMockCampusClient(),
+            vault: vault,
+            stateDirectory: tempDir,
+            registerBridge: false
+        )
+        XCTAssertEqual(reloaded.profiles.map { $0.id }, ["prof-2"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("campus-entry-records.json").path))
+    }
+
+    @MainActor
+    func testCampusEntryStoreSubmitDebounceAndRecordsDiskPrivacy() async throws {
+        let vault = MockStoreVault()
+        let auth = MockWebVPNAuth()
+        auth.visitorSession = CampusVisitorSession(cookieHeader: "JSESSIONID=mock-visitor", viaWebVPN: false)
+
+        let store = CampusEntryStore(
+            authProvider: auth,
+            client: makeMockCampusClient(),
+            vault: vault,
+            stateDirectory: tempDir,
+            registerBridge: false
+        )
+        store.upsertProfile(CampusEntryProfile(
+            id: "prof-main",
+            label: "本人",
+            name: "李四",
+            idCard: "411122199808080037",
+            mobile: "13700137000",
+            campus: .liangxiang,
+            licensePlate: "京B99999",
+            isDefault: true
+        ))
+
+        var requestCount = 0
+        MockCampusURLProtocol.handler = { request in
+            requestCount += 1
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/app-check") {
+                return (200, self.jsonData(["e": "OK", "d": ["eligible": true]]))
+            }
+            if path.hasSuffix("/get-start-department") {
+                return (200, self.jsonData(["e": "OK", "d": ["id": 7, "name": "访客部门"]]))
+            }
+            if path.hasSuffix("/form/start-data") {
+                return (200, self.jsonData(["e": "OK", "d": ["formId": "260"]]))
+            }
+            if path.hasSuffix("/app/save") {
+                return (200, self.jsonData(["e": "OK", "d": ["id": "sess-9001"]]))
+            }
+            if path.hasSuffix("/app/start") {
+                return (200, self.jsonData(["e": "OK", "d": [:]]))
+            }
+            throw URLError(.badURL)
+        }
+
+        let fixedNow = Date(timeIntervalSince1970: 1_797_091_200)
+        let first = await store.submitEntry(campusOverride: .hepingjie, source: .app, now: fixedNow)
+        guard case .success(let record) = first else {
+            XCTFail("Expected .success, got \(first)")
+            return
+        }
+        XCTAssertEqual(record.campus, .hepingjie)
+        XCTAssertEqual(record.sessionId, "sess-9001")
+        XCTAssertTrue(store.hasSubmittedToday(profileId: "prof-main", campus: .hepingjie, now: fixedNow))
+        XCTAssertEqual(requestCount, 5)
+
+        // Verify disk records file never leaks profile PII (name, idCard, mobile, licensePlate).
+        let recordsFile = tempDir.appendingPathComponent("campus-entry-records.json")
+        let recordsText = try String(contentsOf: recordsFile, encoding: .utf8)
+        XCTAssertFalse(recordsText.contains("411122199808080037"))
+        XCTAssertFalse(recordsText.contains("13700137000"))
+        XCTAssertFalse(recordsText.contains("李四"))
+        XCTAssertFalse(recordsText.contains("京B99999"))
+
+        // Second submission on the same day & campus debounces with zero network calls.
+        MockCampusURLProtocol.handler = { _ in
+            XCTFail("Debounced submitEntry must not issue network requests")
+            throw URLError(.cancelled)
+        }
+        store.autoDebounceEnabled = true
+        let second = await store.submitEntry(campusOverride: .hepingjie, source: .shortcut, forceRepeat: false, now: fixedNow)
+        guard case .alreadySubmitted(let existing) = second else {
+            XCTFail("Expected .alreadySubmitted, got \(second)")
+            return
+        }
+        XCTAssertEqual(existing.id, record.id)
+    }
+
+    @MainActor
+    func testCampusEntryStoreDeepLinkParsing() async {
+        let vault = MockStoreVault()
+        let auth = MockWebVPNAuth()
+        auth.visitorSession = CampusVisitorSession(cookieHeader: "JSESSIONID=mock-visitor", viaWebVPN: false)
+
+        let store = CampusEntryStore(
+            authProvider: auth,
+            client: makeMockCampusClient(),
+            vault: vault,
+            stateDirectory: tempDir,
+            registerBridge: false
+        )
+        store.upsertProfile(CampusEntryProfile(
+            id: "prof-dl",
+            label: "默认",
+            name: "王五",
+            idCard: "110101199901019999",
+            mobile: "13600136000",
+            campus: .wangjing,
+            isDefault: true
+        ))
+
+        MockCampusURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/app-check") { return (200, self.jsonData(["e": "OK", "d": ["eligible": true]])) }
+            if path.hasSuffix("/get-start-department") { return (200, self.jsonData(["e": "OK", "d": ["id": 7, "name": "访客"]])) }
+            if path.hasSuffix("/form/start-data") { return (200, self.jsonData(["e": "OK", "d": ["formId": "260"]])) }
+            if path.hasSuffix("/app/save") { return (200, self.jsonData(["e": "OK", "d": ["id": "sess-dl"]])) }
+            if path.hasSuffix("/app/start") { return (200, self.jsonData(["e": "OK", "d": [:]])) }
+            throw URLError(.badURL)
+        }
+
+        let invalidURLs = [
+            "https://campus-entry/book?campus=和平街",
+            "shuttleseat://other-host/book?campus=和平街",
+            "shuttleseat://campus-entry/other?campus=和平街",
+            "shuttleseat://campus-entry/book?campus=unknown",
+            "shuttleseat://campus-entry/book?campus=和平街&campus=良乡",
+            "shuttleseat://campus-entry/book?force=2"
+        ]
+        for raw in invalidURLs {
+            let handled = await store.handleDeepLink(URL(string: raw)!)
+            XCTAssertFalse(handled, "Expected invalid deep link to be ignored: \(raw)")
+        }
+        XCTAssertTrue(store.records.isEmpty)
+
+        let hepingjieURL = URL(string: "shuttleseat://campus-entry/book?campus=%E5%92%8C%E5%B9%B3%E8%A1%97")!
+        let handledHepingjie = await store.handleDeepLink(hepingjieURL)
+        XCTAssertTrue(handledHepingjie)
+        XCTAssertEqual(store.records.first?.campus, .hepingjie)
+        XCTAssertEqual(store.records.first?.source, .deepLink)
+
+        let liangxiangURL = URL(string: "shuttleseat://campus-entry/book?campus=liangxiang")!
+        let handledLiangxiang = await store.handleDeepLink(liangxiangURL)
+        XCTAssertTrue(handledLiangxiang)
+        XCTAssertEqual(store.records.first?.campus, .liangxiang)
+        XCTAssertEqual(store.records.first?.source, .deepLink)
+    }
+
+    // MARK: - 3. LibraryClient Helpers
+
+    func testLibraryClientParseHTTPDate() {
+        let expected = Date(timeIntervalSince1970: 1_797_091_200) // Sat, 12 Dec 2026 16:00:00 GMT
+        XCTAssertEqual(LibraryClient.parseHTTPDate("Sat, 12 Dec 2026 16:00:00 GMT"), expected)
+        XCTAssertEqual(LibraryClient.parseHTTPDate(" Saturday, 12-Dec-26 16:00:00 GMT "), expected)
+        XCTAssertEqual(LibraryClient.parseHTTPDate("Sat Dec 12 16:00:00 2026"), expected)
+        XCTAssertNil(LibraryClient.parseHTTPDate(nil))
+        XCTAssertNil(LibraryClient.parseHTTPDate(""))
+        XCTAssertNil(LibraryClient.parseHTTPDate("2026-12-12 16:00:00"))
+    }
+
+    func testLibraryErrorIsRetryableSeatConflict() {
+        XCTAssertTrue(LibraryError.apiError(code: 1, message: "该座位已被预约").isRetryableSeatConflict)
+        XCTAssertTrue(LibraryError.seatUnavailable("座位已被占用").isRetryableSeatConflict)
+        XCTAssertTrue(LibraryError.apiError(code: 1, message: "时间冲突").isRetryableSeatConflict)
+        XCTAssertTrue(LibraryError.apiError(code: 1, message: "当前不可预约").isRetryableSeatConflict)
+
+        XCTAssertFalse(LibraryError.apiError(code: 1, message: "当前时段已有预约").isRetryableSeatConflict)
+        XCTAssertFalse(LibraryError.apiError(code: 1, message: "已经有预约记录").isRetryableSeatConflict)
+        XCTAssertFalse(LibraryError.apiError(code: 1, message: "已有有效预约").isRetryableSeatConflict)
+        XCTAssertFalse(LibraryError.authRequired.isRetryableSeatConflict)
+        XCTAssertFalse(LibraryError.tokenExpired.isRetryableSeatConflict)
+        XCTAssertFalse(LibraryError.network("连接超时").isRetryableSeatConflict)
+        XCTAssertFalse(LibraryError.invalidResponse.isRetryableSeatConflict)
+    }
+
+    // MARK: - 4. LibraryStore Persistence & Scheduling
+
+    @MainActor
+    func testLibraryStoreScheduleCancelKeepAliveAndPersistence() throws {
+        let auth = MockWebVPNAuth()
+        auth.webVPNSession = WebVPNSession(cookieHeader: "secret_cookie=should_never_be_persisted")
+        let store = LibraryStore(
+            authProvider: auth,
+            stateDirectory: tempDir,
+            autoStartScheduler: false,
+            enableNotifications: false
+        )
+
+        var demandChanges: [Bool] = []
+        store.onKeepAliveDemandChanged = { [weak store] in
+            demandChanges.append(store?.hasPendingScheduledPlan ?? false)
+        }
+
+        let candidate = LibrarySeatCandidate(devId: 1001, devName: "2N183", xPercent: 8.25, yPercent: 89.55)
+        let plan = try store.scheduleSeatPlan(
+            roomId: 10,
+            roomName: "二层北区",
+            labName: "良乡图书馆",
+            targetDate: "2026-12-14",
+            startTime: "08:00",
+            endTime: "12:00",
+            candidateSeats: [candidate],
+            allowSameRoomFallback: true,
+            memo: "备考"
+        )
+
+        var beijing = Calendar(identifier: .gregorian)
+        beijing.timeZone = BeijingTime.timeZone
+        let expectedOpening = beijing.date(from: DateComponents(
+            calendar: beijing,
+            timeZone: BeijingTime.timeZone,
+            year: 2026,
+            month: 12,
+            day: 13,
+            hour: 0,
+            minute: 0,
+            second: 0
+        ))
+        XCTAssertEqual(plan.plannedOpeningAt, expectedOpening)
+        XCTAssertEqual(plan.status, .scheduled)
+        XCTAssertTrue(store.hasPendingScheduledPlan)
+        XCTAssertEqual(store.activePlanCount, 1)
+        XCTAssertEqual(demandChanges, [true])
+
+        store.toggleFavoriteSeat(roomId: 10, devId: 1001)
+        XCTAssertTrue(store.isFavoriteSeat(roomId: 10, devId: 1001))
+
+        let member = LibraryMemberCandidate(accNo: 2001, pid: "2024001", logonName: "2024001", trueName: "同行同学")
+        store.addCompanion(member)
+        store.addCompanion(member)
+        XCTAssertEqual(store.companions.count, 1)
+
+        // Verify persisted JSON excludes cookies/tokens.
+        let stateFile = tempDir.appendingPathComponent("library-workbench-state.json")
+        let persistedText = try String(contentsOf: stateFile, encoding: .utf8)
+        XCTAssertFalse(persistedText.contains("should_never_be_persisted"))
+        XCTAssertFalse(persistedText.contains("secret_cookie"))
+
+        store.cancelPlan(id: plan.id)
+        XCTAssertEqual(store.plans.first?.status, .cancelled)
+        XCTAssertFalse(store.hasPendingScheduledPlan)
+        XCTAssertEqual(store.activePlanCount, 0)
+        XCTAssertEqual(demandChanges, [true, false])
+
+        store.removeCompanion(accNo: 2001)
+        XCTAssertTrue(store.companions.isEmpty)
+
+        // Reload from disk verifies plans, favorites, and companions round-trip cleanly.
+        store.toggleFavoriteSeat(roomId: 10, devId: 1002)
+        store.addCompanion(member)
+        let reloaded = LibraryStore(
+            authProvider: auth,
+            stateDirectory: tempDir,
+            autoStartScheduler: false,
+            enableNotifications: false
+        )
+        XCTAssertEqual(reloaded.plans.count, 1)
+        XCTAssertEqual(reloaded.plans.first?.status, .cancelled)
+        XCTAssertTrue(reloaded.isFavoriteSeat(roomId: 10, devId: 1001))
+        XCTAssertTrue(reloaded.isFavoriteSeat(roomId: 10, devId: 1002))
+        XCTAssertEqual(reloaded.companions.map { $0.accNo }, [2001])
+
+        reloaded.toggleFavoriteSeat(roomId: 10, devId: 1001)
+        XCTAssertFalse(reloaded.isFavoriteSeat(roomId: 10, devId: 1001))
+    }
+}

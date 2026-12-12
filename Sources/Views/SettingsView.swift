@@ -2,7 +2,11 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject private var store: BookingStore
+    @EnvironmentObject private var webVPNStore: WebVPNStore
+    @EnvironmentObject private var campusEntryStore: CampusEntryStore
     @Binding var loginSlot: AccountSlot?
+    @Binding var showWebVPNLogin: Bool
+    @Binding var showVisitorLogin: Bool
 
     private enum Field: Hashable {
         case relayURL
@@ -11,23 +15,51 @@ struct SettingsView: View {
 
     @State private var verifyingSlots: Set<AccountSlot> = []
     @State private var pendingLogoutSlot: AccountSlot?
+    @State private var showWebVPNLogoutConfirm = false
+    @State private var showVisitorLogoutConfirm = false
+    @State private var editMode: EditMode = .inactive
     @State private var isTestingRelay = false
     @State private var relayTestResult: (message: String, isError: Bool)?
     @State private var relayTestTask: Task<Void, Never>?
     @State private var relayTestSeq = 0
     @FocusState private var focusedField: Field?
 
+    init(
+        loginSlot: Binding<AccountSlot?>,
+        showWebVPNLogin: Binding<Bool>,
+        showVisitorLogin: Binding<Bool>
+    ) {
+        self._loginSlot = loginSlot
+        self._showWebVPNLogin = showWebVPNLogin
+        self._showVisitorLogin = showVisitorLogin
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                if !store.statusMessage.isEmpty {
+                if !webVPNStore.statusMessage.isEmpty || !store.statusMessage.isEmpty {
                     Section {
-                        NoticeBanner(message: store.statusMessage, isError: store.isError)
+                        if !webVPNStore.statusMessage.isEmpty {
+                            NoticeBanner(
+                                message: webVPNStore.statusMessage,
+                                isError: webVPNStore.isError
+                            )
                             .listRowInsets(EdgeInsets())
                             .listRowBackground(Color.clear)
+                        }
+                        if !store.statusMessage.isEmpty {
+                            NoticeBanner(
+                                message: store.statusMessage,
+                                isError: store.isError
+                            )
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(Color.clear)
+                        }
                     }
                 }
 
+                webVPNSection
+                visitorSessionSection
                 accountsSection
                 backgroundKeepAliveSection
                 paymentRelaySection
@@ -36,6 +68,13 @@ struct SettingsView: View {
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("设置")
             .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button(editMode.isEditing ? "完成" : "编辑") {
+                        withAnimation {
+                            editMode = editMode.isEditing ? .inactive : .active
+                        }
+                    }
+                }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
                     Button("完成") {
@@ -43,6 +82,7 @@ struct SettingsView: View {
                     }
                 }
             }
+            .environment(\.editMode, $editMode)
             .alert(
                 "确认退出账号？",
                 isPresented: Binding(
@@ -70,14 +110,58 @@ struct SettingsView: View {
                         : "退出后需重新登录账号 \(slot.rawValue)。"
                 )
             }
+            .alert("确认退出 WebVPN？", isPresented: $showWebVPNLogoutConfirm) {
+                Button("退出", role: .destructive) {
+                    webVPNStore.logoutWebVPN()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("退出后将无法访问图书馆预约及需 WebVPN 的校内服务。")
+            }
+            .alert("确认退出访客会话？", isPresented: $showVisitorLogoutConfirm) {
+                Button("退出", role: .destructive) {
+                    webVPNStore.logoutVisitor()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("退出后入校直连提交需重新扫码登录，已保存的入校档案不受影响。")
+            }
             .onDisappear {
                 focusedField = nil
+                if editMode.isEditing {
+                    editMode = .inactive
+                }
             }
         }
     }
 
+    private var webVPNSection: some View {
+        SettingsWebVPNSection(
+            session: webVPNStore.webVPNSession,
+            isAuthenticated: webVPNStore.isWebVPNAuthenticated,
+            isRefreshing: webVPNStore.isRefreshing,
+            onLogin: { showWebVPNLogin = true },
+            onVerify: {
+                Task { @MainActor in
+                    _ = await webVPNStore.verifyWebVPNSession()
+                }
+            },
+            onLogout: { showWebVPNLogoutConfirm = true }
+        )
+    }
+
+    private var visitorSessionSection: some View {
+        SettingsVisitorSessionSection(
+            session: webVPNStore.visitorSession,
+            isAuthenticated: webVPNStore.isVisitorAuthenticated,
+            savedProfileCount: campusEntryStore.profiles.count,
+            onLogin: { showVisitorLogin = true },
+            onLogout: { showVisitorLogoutConfirm = true }
+        )
+    }
+
     private var accountsSection: some View {
-        Section("账号管理") {
+        Section("班车账号管理") {
             ForEach(AccountSlot.allCases) { slot in
                 let acc = store.account(for: slot)
                 let isVerifying = verifyingSlots.contains(slot)
@@ -176,7 +260,7 @@ struct SettingsView: View {
         } header: {
             Text("后台运行")
         } footer: {
-            Text("有待执行计划时自动开启，锁屏或切换应用仍会准点提交。")
+            Text("有待执行计划时自动开启，锁屏或切换应用仍会准点执行班车预约与 00:00 图书馆抢座。")
         }
     }
 
@@ -244,9 +328,35 @@ struct SettingsView: View {
 
     private var defaultPreferencesSection: some View {
         Section("默认选座偏好") {
-            Text(store.defaultSeatPreferences.map(\.label).joined(separator: " / "))
-                .font(.footnote)
+            Text("按顺序优先选座，点右上角「编辑」可拖动排序")
+                .font(.caption)
                 .foregroundStyle(.secondary)
+
+            ForEach(store.defaultSeatPreferences) { pref in
+                let rank = (store.defaultSeatPreferences.firstIndex(of: pref) ?? 0) + 1
+                HStack(spacing: 10) {
+                    Text("\(rank)")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(AppTheme.accent)
+                        .frame(width: 20, height: 20)
+                        .background(
+                            AppTheme.accent.opacity(0.14),
+                            in: RoundedRectangle(cornerRadius: AppTheme.badgeRadius, style: .continuous)
+                        )
+                    Text(pref.label)
+                        .font(.subheadline)
+                    Spacer()
+                    if !editMode.isEditing {
+                        Image(systemName: "line.3.horizontal")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            }
+            .onMove { indices, newOffset in
+                store.defaultSeatPreferences.move(fromOffsets: indices, toOffset: newOffset)
+            }
+            .deleteDisabled(true)
 
             Button("恢复默认顺序") {
                 store.resetDefaultSeatPreferences()
@@ -306,6 +416,221 @@ struct SettingsView: View {
                 guard currentSeq == relayTestSeq, !Task.isCancelled else { return }
                 relayTestResult = (error.localizedDescription, true)
             }
+        }
+    }
+}
+
+private struct SettingsWebVPNSection: View {
+    let session: WebVPNSession?
+    let isAuthenticated: Bool
+    let isRefreshing: Bool
+    let onLogin: () -> Void
+    let onVerify: () -> Void
+    let onLogout: () -> Void
+
+    private var accountTitle: String {
+        if let display = nonEmpty(session?.displayName), let user = nonEmpty(session?.username), display != user {
+            return "\(display) · \(user)"
+        }
+        return nonEmpty(session?.displayName) ?? nonEmpty(session?.username) ?? (isAuthenticated ? "已登录校园账号" : "未登录")
+    }
+
+    private var statusDetail: String {
+        guard isAuthenticated else { return "登录后可使用图书馆预约与校内服务" }
+        if let refreshedAt = session?.lastRefreshedAt {
+            return "上次验证：\(BeijingTime.formatDateTime(refreshedAt))"
+        }
+        return "会话已保存"
+    }
+
+    var body: some View {
+        Section("校园 WebVPN（图书馆与校内服务）") {
+            HStack(spacing: 12) {
+                Image(systemName: "lock.shield.fill")
+                    .font(.title3)
+                    .foregroundStyle(isAuthenticated ? AppTheme.success : Color.secondary)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        (isAuthenticated ? AppTheme.success : Color.secondary).opacity(0.14),
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(accountTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    Text(statusDetail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 6)
+
+                StatusBadge(
+                    text: isAuthenticated ? "已登录" : "未登录",
+                    tone: isAuthenticated ? .success : .neutral
+                )
+            }
+            .padding(.vertical, 2)
+
+            HStack(spacing: 8) {
+                Button(action: onLogin) {
+                    Text("登录 WebVPN")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isAuthenticated ? AppTheme.accent : Color.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(
+                            isAuthenticated ? AppTheme.accent.opacity(0.16) : AppTheme.accent,
+                            in: RoundedRectangle(cornerRadius: AppTheme.badgeRadius, style: .continuous)
+                        )
+                }
+                .buttonStyle(.borderless)
+                .disabled(isRefreshing)
+
+                if isAuthenticated {
+                    Button(action: onVerify) {
+                        Group {
+                            if isRefreshing {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Text("验证会话")
+                            }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(AppTheme.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            AppTheme.accent.opacity(0.16),
+                            in: RoundedRectangle(cornerRadius: AppTheme.badgeRadius, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(isRefreshing)
+
+                    Spacer(minLength: 0)
+
+                    Button(role: .destructive, action: onLogout) {
+                        Text("退出")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(AppTheme.danger)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                AppTheme.danger.opacity(0.16),
+                                in: RoundedRectangle(cornerRadius: AppTheme.badgeRadius, style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(isRefreshing)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func nonEmpty(_ text: String?) -> String? {
+        guard let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+}
+
+private struct SettingsVisitorSessionSection: View {
+    let session: CampusVisitorSession?
+    let isAuthenticated: Bool
+    let savedProfileCount: Int
+    let onLogin: () -> Void
+    let onLogout: () -> Void
+
+    private var titleText: String {
+        if let name = session?.displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        return isAuthenticated ? "已登录访客会话" : "未登录"
+    }
+
+    private var subtitleText: String {
+        if isAuthenticated {
+            let routeText = session?.viaWebVPN == true ? "WebVPN 通道" : "直连通道"
+            if savedProfileCount > 0 {
+                return "\(routeText) · 已保存 \(savedProfileCount) 份入校档案"
+            }
+            return routeText
+        }
+        if savedProfileCount > 0 {
+            return "已保存 \(savedProfileCount) 份入校档案，扫码登录后可直连提交"
+        }
+        return "微信扫码登录后支持直连预约入校"
+    }
+
+    var body: some View {
+        Section("入校访客会话") {
+            HStack(spacing: 12) {
+                Image(systemName: "person.badge.key.fill")
+                    .font(.title3)
+                    .foregroundStyle(isAuthenticated ? AppTheme.wechatGreen : Color.secondary)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        (isAuthenticated ? AppTheme.wechatGreen : Color.secondary).opacity(0.14),
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(titleText)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    Text(subtitleText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 6)
+
+                StatusBadge(
+                    text: isAuthenticated ? "已登录" : "未登录",
+                    tone: isAuthenticated ? .success : .neutral
+                )
+            }
+            .padding(.vertical, 2)
+
+            HStack(spacing: 8) {
+                Button(action: onLogin) {
+                    Text("访客登录")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isAuthenticated ? AppTheme.accent : Color.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(
+                            isAuthenticated ? AppTheme.accent.opacity(0.16) : AppTheme.accent,
+                            in: RoundedRectangle(cornerRadius: AppTheme.badgeRadius, style: .continuous)
+                        )
+                }
+                .buttonStyle(.borderless)
+
+                if isAuthenticated {
+                    Spacer(minLength: 0)
+
+                    Button(role: .destructive, action: onLogout) {
+                        Text("退出")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(AppTheme.danger)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                AppTheme.danger.opacity(0.16),
+                                in: RoundedRectangle(cornerRadius: AppTheme.badgeRadius, style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+            .padding(.vertical, 2)
         }
     }
 }

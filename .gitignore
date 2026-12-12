@@ -6,3 +6,5 @@ ShuttleSeat.xcodeproj/
 xcuserdata/
 DerivedData/
 .wrangler/
+.codegraph/
+.projectmem/

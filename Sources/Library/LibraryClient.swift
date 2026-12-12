@@ -1,0 +1,442 @@
+import Foundation
+
+enum LibraryError: Error, LocalizedError {
+    case authRequired
+    case tokenExpired
+    case apiError(code: Int, message: String)
+    case seatUnavailable(String)
+    case network(String)
+    case invalidResponse
+    case cryptoFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .authRequired: return "请重新登录图书馆"
+        case .tokenExpired: return "图书馆登录凭据已过期"
+        case .apiError(_, let message), .seatUnavailable(let message),
+             .network(let message), .cryptoFailed(let message): return message
+        case .invalidResponse: return "图书馆响应格式无效"
+        }
+    }
+
+    var isRetryableSeatConflict: Bool {
+        let message: String
+        switch self {
+        case .apiError(_, let value), .seatUnavailable(let value): message = value
+        default: return false
+        }
+        // An existing reservation for this account also blocks other seats.
+        if ["已有预约", "已经有预约", "已有有效预约", "已存在预约", "已有未结束", "已有未完成"].contains(where: message.contains) {
+            return false
+        }
+        return ["已被预约", "已被占用", "占用", "冲突", "状态异常", "不可预约"].contains(where: message.contains)
+    }
+}
+
+struct LibraryPublicKey: Codable, Equatable {
+    var publicKey: String
+    var nonceStr: String
+}
+
+struct LibraryReservationResponse: Equatable {
+    var uuid: String?
+    var resvId: Int?
+    var message: String
+}
+
+final class LibraryClient {
+    private final class RedirectDelegate: NSObject, URLSessionTaskDelegate {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
+    private let session: URLSession
+    private let ownsSession: Bool
+    private let floorplans = NSCache<NSNumber, NSData>()
+
+    init(session: URLSession? = nil) {
+        if let session = session {
+            self.session = session
+            ownsSession = false
+        } else {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.httpCookieStorage = nil
+            configuration.httpShouldSetCookies = false
+            configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+            configuration.timeoutIntervalForRequest = 20
+            configuration.timeoutIntervalForResource = 60
+            self.session = URLSession(configuration: configuration, delegate: RedirectDelegate(), delegateQueue: nil)
+            ownsSession = true
+        }
+        floorplans.totalCostLimit = 30 * 1024 * 1024
+    }
+
+    deinit {
+        if ownsSession { session.invalidateAndCancel() }
+    }
+
+    func fetchUserInfo(cookieHeader: String, viaWebVPN: Bool = true) async throws -> (user: LibraryUserInfo, serverDate: Date?) {
+        let (object, response) = try await request("auth/userInfo", cookieHeader: cookieHeader, viaWebVPN: viaWebVPN)
+        let user: LibraryUserInfo = try decode(object["data"])
+        return (user, Self.parseHTTPDate(response.value(forHTTPHeaderField: "Date")))
+    }
+
+    func fetchSeatMenu(cookieHeader: String, token: String, viaWebVPN: Bool = true) async throws -> [LibraryFloor] {
+        let (object, _) = try await request("seatMenu", cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
+        return try decode(list(object["data"]))
+    }
+
+    func fetchRoomMenu(cookieHeader: String, token: String, viaWebVPN: Bool = true) async throws -> [LibraryStudyRoomKind] {
+        let (object, _) = try await request("roomMenu", cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
+        return try decode(list(object["data"]))
+    }
+
+    func fetchSeats(roomId: Int, date: String, cookieHeader: String, token: String, viaWebVPN: Bool = true) async throws -> [LibrarySeat] {
+        let (object, _) = try await request("reserve", query: [
+            URLQueryItem(name: "roomIds", value: String(roomId)),
+            URLQueryItem(name: "resvDates", value: LibraryOpeningRule.compactDateString(from: date)),
+            URLQueryItem(name: "sysKind", value: "8")
+        ], cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
+        let values = try list(object["data"]).map { value -> [String: Any] in
+            guard var seat = value as? [String: Any] else { throw LibraryError.invalidResponse }
+            seat["resvInfo"] = try slots(seat["resvInfo"])
+            return seat
+        }
+        return try decode(values)
+    }
+
+    func fetchStudyRooms(kindId: Int, date: String, cookieHeader: String, token: String, viaWebVPN: Bool = true) async throws -> [LibraryStudyRoom] {
+        let (object, _) = try await request("reserve", query: [
+            URLQueryItem(name: "sysKind", value: "1"),
+            URLQueryItem(name: "resvDates", value: LibraryOpeningRule.compactDateString(from: date)),
+            URLQueryItem(name: "page", value: "1"),
+            URLQueryItem(name: "pageSize", value: "20"),
+            URLQueryItem(name: "kindIds", value: String(kindId))
+        ], cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
+        let values = try list(object["data"]).map { value -> [String: Any] in
+            guard var room = value as? [String: Any] else { throw LibraryError.invalidResponse }
+            room["resvInfo"] = try slots(room["resvInfo"])
+            return room
+        }
+        return try decode(values)
+    }
+
+    func fetchFloorplanPath(roomId: Int, cookieHeader: String, token: String, viaWebVPN: Bool = true) async throws -> String? {
+        let (object, _) = try await request("sysInfo", query: [
+            URLQueryItem(name: "sysType", value: "2"),
+            URLQueryItem(name: "sysValue", value: String(roomId)),
+            URLQueryItem(name: "sysKind", value: "16")
+        ], cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
+        if object["data"] == nil || object["data"] is NSNull { return nil }
+        guard let data = object["data"] as? [String: Any] else { throw LibraryError.invalidResponse }
+        guard let content = data["content"], !(content is NSNull) else { return nil }
+        guard let path = content as? String else { throw LibraryError.invalidResponse }
+        return path.isEmpty ? nil : path
+    }
+
+    func fetchFloorplanImageData(roomId: Int, cookieHeader: String, token: String, viaWebVPN: Bool = true) async throws -> Data {
+        let cacheKey = NSNumber(value: roomId)
+        if let cached = floorplans.object(forKey: cacheKey) { return cached as Data }
+        let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("LibraryFloorplans", isDirectory: true)
+        let file = directory?.appendingPathComponent("room_\(roomId).jpg")
+        if let file = file, let cached = try? Data(contentsOf: file), Self.isImage(cached) {
+            floorplans.setObject(cached as NSData, forKey: cacheKey, cost: cached.count)
+            return cached
+        }
+        guard let path = try await fetchFloorplanPath(roomId: roomId, cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN) else {
+            throw LibraryError.invalidResponse
+        }
+        let data = try await downloadImage(path: path, cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
+        floorplans.setObject(data as NSData, forKey: cacheKey, cost: data.count)
+        if let directory = directory, let file = file {
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: nil)
+            try? data.write(to: file, options: .atomic)
+        }
+        return data
+    }
+
+    func fetchStudyRoomPhotoData(roomSn: String, cookieHeader: String, token: String, viaWebVPN: Bool = true) async throws -> Data? {
+        let (object, _) = try await request("pad/picture", query: [URLQueryItem(name: "roomNo", value: roomSn)],
+            cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
+        var value = object["data"]
+        if let entries = value as? [Any] { value = entries.first }
+        if let entry = value as? [String: Any] {
+            value = entry["picPath"] ?? entry["picture"] ?? entry["path"] ?? entry["url"] ?? entry["content"]
+        }
+        guard let value = value, !(value is NSNull) else { return nil }
+        guard let path = value as? String else { throw LibraryError.invalidResponse }
+        if path.isEmpty { return nil }
+        return try await downloadImage(path: path, cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
+    }
+
+    func searchMembers(keyword: String, cookieHeader: String, token: String, viaWebVPN: Bool = true) async throws -> [LibraryMemberCandidate] {
+        let (object, _) = try await request("account/getMembers", query: [
+            URLQueryItem(name: "key", value: keyword),
+            URLQueryItem(name: "page", value: "1"),
+            URLQueryItem(name: "pageNum", value: "10")
+        ], cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
+        return try decode(list(object["data"]))
+    }
+
+    func fetchPublicKey(cookieHeader: String, token: String, viaWebVPN: Bool = true) async throws -> (key: LibraryPublicKey, serverDate: Date?) {
+        let (object, response) = try await request("login/publicKey", cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
+        let key: LibraryPublicKey = try decode(object["data"])
+        return (key, Self.parseHTTPDate(response.value(forHTTPHeaderField: "Date")))
+    }
+
+    func reserveSeat(accNo: Int, devId: Int, beginTime: String, endTime: String, memo: String = "", publicKey: LibraryPublicKey? = nil, cookieHeader: String, token: String, viaWebVPN: Bool = true) async throws -> LibraryReservationResponse {
+        let pk: LibraryPublicKey
+        if let publicKey = publicKey {
+            pk = publicKey
+        } else {
+            pk = try await fetchPublicKey(cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN).key
+        }
+        let aesKey = LibraryCrypto.generateAESKey(length: 16)
+        let encryptVlaue: String
+        let resvDevEncrypts: [String]
+        do {
+            encryptVlaue = try LibraryCrypto.encryptAESKeyWithRSA(aesKey, spkiBase64PublicKey: pk.publicKey)
+            resvDevEncrypts = [try LibraryCrypto.encryptSeatDevId(devId, aesKey: aesKey)]
+        } catch {
+            throw LibraryError.cryptoFailed(error.localizedDescription)
+        }
+        let payload: [String: Any] = [
+            "sysKind": 8, "appAccNo": accNo, "memberKind": 1, "resvMember": [accNo],
+            "resvBeginTime": beginTime, "resvEndTime": endTime, "testName": "", "captcha": "",
+            "resvProperty": 0, "resvDev": [0], "encryptVlaue": encryptVlaue,
+            "resvDevEncrypts": resvDevEncrypts, "memo": memo
+        ]
+        let (object, _) = try await request("reserve/seat", body: payload, cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
+        return reservationResponse(object)
+    }
+
+    func reserveStudyRoom(accNo: Int, memberAccNos: [Int], devId: Int, beginTime: String, endTime: String, theme: String = "", memo: String = "", cookieHeader: String, token: String, viaWebVPN: Bool = true) async throws -> LibraryReservationResponse {
+        var members = [accNo]
+        for member in memberAccNos where !members.contains(member) { members.append(member) }
+        let payload: [String: Any] = [
+            "sysKind": 1, "appAccNo": accNo, "memberKind": members.count > 1 ? 2 : 1,
+            "resvMember": members, "resvDev": [devId], "resvBeginTime": beginTime,
+            "resvEndTime": endTime, "testName": theme, "captcha": "", "memo": memo,
+            "resvKind": 2, "resvProperty": 0, "appUrl": "", "addServices": [String]()
+        ]
+        let (object, _) = try await request("reserve", body: payload, cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
+        return reservationResponse(object)
+    }
+
+    func fetchMyReservations(beginDate: String, endDate: String, cookieHeader: String, token: String, viaWebVPN: Bool = true) async throws -> [LibraryReservationItem] {
+        let (object, _) = try await request("reserve/resvInfo", query: [
+            URLQueryItem(name: "beginDate", value: beginDate),
+            URLQueryItem(name: "endDate", value: endDate),
+            URLQueryItem(name: "needStatus", value: "8582"),
+            URLQueryItem(name: "page", value: "1"),
+            URLQueryItem(name: "pageNum", value: "20"),
+            URLQueryItem(name: "orderKey", value: "gmt_create"),
+            URLQueryItem(name: "orderModel", value: "desc")
+        ], cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
+        return try decode(list(object["data"]))
+    }
+
+    func endReservationEarly(uuid: String, cookieHeader: String, token: String, viaWebVPN: Bool = true) async throws {
+        _ = try await request("reserve/endAhaed", body: ["uuid": uuid], cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
+    }
+
+    func cancelReservation(uuid: String, cookieHeader: String, token: String, viaWebVPN: Bool = true) async throws {
+        _ = try await request("reserve/delete", body: ["uuid": uuid], cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
+    }
+
+    static func parseHTTPDate(_ raw: String?) -> Date? {
+        guard let raw = raw else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.isLenient = false
+        // RFC 7231 recipients also accept the two obsolete HTTP-date formats.
+        for format in ["EEE, dd MMM yyyy HH:mm:ss 'GMT'", "EEEE, dd-MMM-yy HH:mm:ss 'GMT'", "EEE MMM d HH:mm:ss yyyy"] {
+            formatter.dateFormat = format
+            if let date = formatter.date(from: raw.trimmingCharacters(in: .whitespacesAndNewlines)) { return date }
+        }
+        return nil
+    }
+
+    private func request(
+        _ path: String,
+        query: [URLQueryItem] = [],
+        body: [String: Any]? = nil,
+        cookieHeader: String,
+        token: String = "",
+        viaWebVPN: Bool
+    ) async throws -> ([String: Any], HTTPURLResponse) {
+        let baseURL = WebVPNURLRewriter.targetBaseURL(for: .library, viaWebVPN: viaWebVPN)
+        guard var components = URLComponents(url: baseURL.appendingPathComponent("ic-web/" + path), resolvingAgainstBaseURL: false) else {
+            throw LibraryError.invalidResponse
+        }
+        if !query.isEmpty { components.queryItems = query }
+        guard let url = components.url else { throw LibraryError.invalidResponse }
+        var request = makeRequest(url, cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
+        if let body = body {
+            request.httpMethod = "POST"
+            request.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let (data, response) = try await perform(request)
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let code = Self.integer(object["code"]) else { throw LibraryError.invalidResponse }
+        let message = (object["message"] as? String) ?? (object["msg"] as? String) ?? ""
+        if code == 30001 || code == 30002 || message.contains("未登录") || message.contains("未登陆") {
+            throw LibraryError.authRequired
+        }
+        guard code == 0 || code == 200 else {
+            if message.lowercased().contains("token") && ["过期", "失效", "expired", "invalid"].contains(where: message.lowercased().contains) {
+                throw LibraryError.tokenExpired
+            }
+            let error = LibraryError.apiError(code: code, message: message.isEmpty ? "图书馆请求失败（\(code)）" : message)
+            if error.isRetryableSeatConflict { throw LibraryError.seatUnavailable(message) }
+            throw error
+        }
+        return (object, response)
+    }
+
+    private func makeRequest(_ url: URL, cookieHeader: String, token: String, viaWebVPN: Bool) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("1", forHTTPHeaderField: "lan")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(WebVPNURLRewriter.targetBaseURL(for: .library, viaWebVPN: viaWebVPN).absoluteString, forHTTPHeaderField: "Referer")
+        if viaWebVPN { request.setValue(WebVPNClient.normalizeCookieHeader(cookieHeader), forHTTPHeaderField: "Cookie") }
+        if !token.isEmpty { request.setValue(token, forHTTPHeaderField: "token") }
+        return request
+    }
+
+    private func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let data: Data
+        let result: URLResponse
+        do {
+            (data, result) = try await session.data(for: request)
+        } catch {
+            if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw CancellationError() }
+            // Transport descriptions can contain URLs or credentials.
+            throw LibraryError.network("图书馆网络请求失败，请稍后重试")
+        }
+        guard let response = result as? HTTPURLResponse else { throw LibraryError.invalidResponse }
+        let location = response.value(forHTTPHeaderField: "Location") ?? ""
+        let destination = URL(string: location, relativeTo: response.url)?.absoluteURL
+        if response.statusCode == 401 || response.statusCode == 403 ||
+            Self.isLoginURL(response.url) || Self.isLoginURL(destination) {
+            throw LibraryError.authRequired
+        }
+        let prefix = String(decoding: data.prefix(512), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if response.mimeType?.lowercased().contains("html") == true ||
+            prefix.hasPrefix("<!doctype html") || prefix.hasPrefix("<html") ||
+            prefix.hasPrefix("<head") || prefix.hasPrefix("<body") {
+            throw LibraryError.authRequired
+        }
+        guard (200..<300).contains(response.statusCode) else {
+            throw LibraryError.network("图书馆请求失败（HTTP \(response.statusCode)）")
+        }
+        return (data, response)
+    }
+
+    private static func isLoginURL(_ url: URL?) -> Bool {
+        guard let url = url else { return false }
+        let path = url.path.lowercased()
+        if path.contains("/ic-web/") { return false }
+        return url.host?.lowercased() == WebVPNTargetHost.cas.rawValue ||
+            path.contains("/cas/") || path.hasSuffix("/login") || path.contains("/login/") ||
+            path.contains("/authserver/")
+    }
+
+    private func downloadImage(path: String, cookieHeader: String, token: String, viaWebVPN: Bool) async throws -> Data {
+        let baseURL = WebVPNURLRewriter.targetBaseURL(for: .library, viaWebVPN: viaWebVPN)
+        guard let decoded = path.removingPercentEncoding else { throw LibraryError.invalidResponse }
+        var relative = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        while relative.hasPrefix("/") { relative.removeFirst() }
+        if relative.hasPrefix("ic-web/") { relative.removeFirst("ic-web/".count) }
+        let parts = relative.split(separator: "/", omittingEmptySubsequences: false)
+        guard !relative.isEmpty, !relative.contains(":"), !relative.contains("\\"),
+              !parts.contains(".."), !parts.contains(".") else { throw LibraryError.invalidResponse }
+        // Encode each segment once so existing escapes and spaces both resolve correctly.
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/%?#")
+        let encoded = try parts.map { part -> String in
+            guard let value = String(part).addingPercentEncoding(withAllowedCharacters: allowed) else {
+                throw LibraryError.invalidResponse
+            }
+            return value
+        }.joined(separator: "/")
+        guard let url = URL(string: "ic-web/" + encoded, relativeTo: baseURL)?.absoluteURL else {
+            throw LibraryError.invalidResponse
+        }
+        var request = makeRequest(url, cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
+        request.setValue("image/*", forHTTPHeaderField: "Accept")
+        let (data, _) = try await perform(request)
+        guard Self.isImage(data) else { throw LibraryError.invalidResponse }
+        return data
+    }
+
+    private static func isImage(_ data: Data) -> Bool {
+        let bytes = Array(data.prefix(12))
+        if bytes.starts(with: [0xff, 0xd8, 0xff]) { return true }
+        if bytes.starts(with: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) { return true }
+        if bytes.starts(with: Array("GIF87a".utf8)) || bytes.starts(with: Array("GIF89a".utf8)) { return true }
+        if bytes.starts(with: [0x42, 0x4d]) { return true }
+        return bytes.count == 12 && bytes.starts(with: Array("RIFF".utf8)) && Array(bytes[8..<12]) == Array("WEBP".utf8)
+    }
+
+    private func decode<T: Decodable>(_ value: Any?) throws -> T {
+        guard let value = value, !(value is NSNull) else { throw LibraryError.invalidResponse }
+        do {
+            let data = try JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed])
+            return try JSONDecoder().decode(T.self, from: data)
+        } catch {
+            throw LibraryError.invalidResponse
+        }
+    }
+
+    private func list(_ value: Any?) throws -> [Any] {
+        if let values = value as? [Any] { return values }
+        if let object = value as? [String: Any] {
+            for key in ["records", "rows", "list", "data"] {
+                if let values = object[key] as? [Any] { return values }
+            }
+        }
+        throw LibraryError.invalidResponse
+    }
+
+    private func slots(_ value: Any?) throws -> [[String: Any]] {
+        if value == nil || value is NSNull { return [] }
+        return try list(value).enumerated().map { index, value in
+            guard var slot = value as? [String: Any] else { throw LibraryError.invalidResponse }
+            if slot["id"] == nil || slot["id"] is NSNull {
+                slot["id"] = (slot["uuid"] as? String) ?? Self.integer(slot["resvId"]).map { String($0) } ?? String(index)
+            } else if let number = slot["id"] as? NSNumber {
+                slot["id"] = number.stringValue
+            }
+            return slot
+        }
+    }
+
+    private func reservationResponse(_ object: [String: Any]) -> LibraryReservationResponse {
+        let data = object["data"] as? [String: Any]
+        return LibraryReservationResponse(
+            uuid: (data?["uuid"] as? String) ?? (object["data"] as? String),
+            resvId: Self.integer(data?["resvId"]),
+            message: (object["message"] as? String) ?? (object["msg"] as? String) ?? "预约成功"
+        )
+    }
+
+    private static func integer(_ value: Any?) -> Int? {
+        if let value = value as? Int { return value }
+        if let value = value as? String { return Int(value) }
+        return nil
+    }
+}
