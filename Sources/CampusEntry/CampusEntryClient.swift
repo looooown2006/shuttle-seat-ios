@@ -177,11 +177,12 @@ final class CampusEntryClient {
                 $0.expiresDate.map { $0 > Date() } ?? true
             }.sorted { $0.path.count < $1.path.count }.map { "\($0.name)=\($0.value)" }.joined(separator: "; "))
             guard !header.isEmpty else { throw CampusEntryError.authenticationRequired }
-            let payload = baseObject["d"] as? [String: Any] ?? [:]
+            let basePayload = baseObject["d"] as? [String: Any] ?? [:]
             let visitor = CampusVisitorSession(
                 cookieHeader: header, displayName: info.name,
-                departmentId: Self.integer(payload["department_id"]),
-                departmentName: Self.string(payload["department_name"]), viaWebVPN: login.qr.route == .webVPN
+                departmentId: Self.integer(basePayload["depart_id"] ?? basePayload["department_id"]),
+                departmentName: Self.string(basePayload["depart_name"] ?? basePayload["department_name"]),
+                viaWebVPN: login.qr.route == .webVPN
             )
             try Task.checkCancellation()
             let completed = locked { () -> Bool in
@@ -216,7 +217,7 @@ final class CampusEntryClient {
         let payload = object["d"] as? [String: Any] ?? [:]
         let message = Self.string(payload["message"] ?? payload["msg"] ?? object["m"] ?? object["message"] ?? object["msg"]) ?? ""
         if Self.string(object["e"]) != "OK" { return (false, message) }
-        let value = payload["eligible"] ?? payload["check"] ?? payload["status"] ?? payload["result"] ?? object["d"]
+        let value = payload["is_apply"] ?? payload["eligible"] ?? payload["check"] ?? payload["status"] ?? payload["result"] ?? object["d"]
         if let bool = value as? Bool { return (bool, message) }
         if let text = Self.string(value)?.lowercased(), ["0", "1", "true", "false"].contains(text) {
             return (["1", "true"].contains(text), message)
