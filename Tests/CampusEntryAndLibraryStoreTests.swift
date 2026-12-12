@@ -739,11 +739,13 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
         XCTAssertEqual(submitCalls, beforeDeepLinks)
 
         let multiURL = URL(string: "shuttleseat://campus-entry/book?campus=%E5%92%8C%E5%B9%B3%E8%A1%97,%E8%89%AF%E4%B9%A1&force=1")!
-        XCTAssertTrue(await store.handleDeepLink(multiURL))
+        let handledMulti = await store.handleDeepLink(multiURL)
+        XCTAssertTrue(handledMulti)
         XCTAssertEqual(store.records.first?.campuses, [.hepingjie, .liangxiang])
 
         let allURL = URL(string: "shuttleseat://campus-entry/book?campus=%E5%85%A8%E9%83%A8&force=1")!
-        XCTAssertTrue(await store.handleDeepLink(allURL))
+        let handledAll = await store.handleDeepLink(allURL)
+        XCTAssertTrue(handledAll)
         XCTAssertEqual(store.records.first?.campuses, CampusLocation.allCases)
     }
 
