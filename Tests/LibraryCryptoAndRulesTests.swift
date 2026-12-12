@@ -52,7 +52,7 @@ final class LibraryCryptoAndRulesTests: XCTestCase {
                 )
             }
         }
-        XCTAssertEqual(status, kCCSuccess)
+        XCTAssertEqual(status, CCCryptorStatus(kCCSuccess))
         let expectedHex = referenceOut.prefix(referenceLen).map { String(format: "%02X", $0) }.joined()
         XCTAssertEqual(encryptedDevId, expectedHex)
 
