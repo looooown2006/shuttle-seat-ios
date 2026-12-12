@@ -638,7 +638,7 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
         XCTAssertEqual(decodedProfile.campus, .liangxiang)
 
         let legacyRecordJSON = """
-        {"id":"rec-1","profileId":"legacy-1","profileLabel":"旧档案","campus":"wangjing","entryDate":"2026-12-12","submittedAt":1797091200,"source":"app","route":"webVPN","status":"submitted","message":"ok"}
+        {"id":"rec-1","profileId":"legacy-1","campus":"wangjing","day":"2026-12-12","submittedAt":1797091200,"sessionId":"sess-old","source":"app","route":"webVPN","status":"submitted"}
         """
         let decodedRecord = try JSONDecoder().decode(CampusEntryRecord.self, from: Data(legacyRecordJSON.utf8))
         XCTAssertEqual(decodedRecord.campuses, [.wangjing])
