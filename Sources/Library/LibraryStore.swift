@@ -39,6 +39,7 @@ final class LibraryStore: ObservableObject {
     private let enableNotifications: Bool
     private var cachedToken: String?
     private var seatLoadSequence = 0
+    private var loadingFloorplanRoomIds = Set<Int>()
     private var timer: Timer?
     private var runningPlanIds = Set<String>()
     private var prefetchedKeys: [String: LibraryPublicKey] = [:]
@@ -64,12 +65,17 @@ final class LibraryStore: ObservableObject {
             records = Array(state.records.suffix(100))
             favoriteSeatKeys = state.favoriteSeatKeys
             companions = state.companions
+            recoverInterruptedPlans()
         }
         previousPendingState = hasPendingScheduledPlan
         if enableNotifications {
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         }
         if autoStartScheduler { updateScheduler() }
+    }
+
+    deinit {
+        timer?.invalidate()
     }
 
     func ensureSession() async throws -> (cookieHeader: String, user: LibraryUserInfo) {
@@ -101,9 +107,10 @@ final class LibraryStore: ObservableObject {
         defer { isLoadingMenu = false }
         do {
             let auth = try await ensureSession()
+            let range = Self.reservationQueryDateRange()
             async let floorResult = client.fetchSeatMenu(cookieHeader: auth.cookieHeader, token: auth.user.token)
             async let kindResult = client.fetchRoomMenu(cookieHeader: auth.cookieHeader, token: auth.user.token)
-            async let reservationResult = client.fetchMyReservations(beginDate: "", endDate: "", cookieHeader: auth.cookieHeader, token: auth.user.token)
+            async let reservationResult = client.fetchMyReservations(beginDate: range.begin, endDate: range.end, cookieHeader: auth.cookieHeader, token: auth.user.token)
             floors = try await floorResult
             studyRoomKinds = try await kindResult
             myReservations = (try? await reservationResult) ?? []
@@ -130,9 +137,12 @@ final class LibraryStore: ObservableObject {
     }
 
     func loadFloorplan(roomId: Int) async {
-        guard floorplanImages[roomId] == nil else { return }
+        guard floorplanImages[roomId] == nil, loadingFloorplanRoomIds.insert(roomId).inserted else { return }
         isLoadingFloorplan = true
-        defer { isLoadingFloorplan = false }
+        defer {
+            loadingFloorplanRoomIds.remove(roomId)
+            isLoadingFloorplan = !loadingFloorplanRoomIds.isEmpty
+        }
         do {
             let auth = try await ensureSession()
             floorplanImages[roomId] = try await client.fetchFloorplanImageData(roomId: roomId, cookieHeader: auth.cookieHeader, token: auth.user.token)
@@ -197,8 +207,8 @@ final class LibraryStore: ObservableObject {
     func refreshMyReservations() async {
         do {
             let auth = try await ensureSession()
-            let today = BeijingTime.todayString()
-            myReservations = try await client.fetchMyReservations(beginDate: today, endDate: today, cookieHeader: auth.cookieHeader, token: auth.user.token)
+            let range = Self.reservationQueryDateRange()
+            myReservations = try await client.fetchMyReservations(beginDate: range.begin, endDate: range.end, cookieHeader: auth.cookieHeader, token: auth.user.token)
         } catch { setNotice(error.localizedDescription, error: true) }
     }
     func endReservationEarly(uuid: String) async { await reservationAction(uuid: uuid, early: true) }
@@ -258,12 +268,14 @@ final class LibraryStore: ObservableObject {
             append(record)
             if let current = plans.firstIndex(where: { $0.id == planId }) { plans[current].status = record.success ? .completed : .failed; plans[current].statusMessage = record.message }
             runningPlanIds.remove(planId); prefetchedKeys.removeValue(forKey: planId); persist(); notifyPendingChange()
-            await refreshMyReservations(); postNotification(record)
+            await refreshMyReservations()
         }
     }
 
     private func executeSeat(roomId: Int, roomName: String, labName: String, date: String, startTime: String, endTime: String, candidates: [LibrarySeatCandidate], allowFallback: Bool, memo: String, planId: String?, publicKey: LibraryPublicKey?) async -> LibraryExecutionRecord {
         isSubmitting = true; defer { isSubmitting = false }
+        let beginTimestamp = Self.formatTimestamp(date: date, time: startTime)
+        let endTimestamp = Self.formatTimestamp(date: date, time: endTime)
         do {
             let auth = try await ensureSession()
             var key = publicKey
@@ -273,7 +285,7 @@ final class LibraryStore: ObservableObject {
                 tried.insert(candidate.devId)
                 do {
                     if key == nil { key = try await client.fetchPublicKey(cookieHeader: auth.cookieHeader, token: auth.user.token).key }
-                    let response = try await client.reserveSeat(accNo: auth.user.accNo, devId: candidate.devId, beginTime: date + " " + startTime, endTime: date + " " + endTime, memo: memo, publicKey: key, cookieHeader: auth.cookieHeader, token: auth.user.token)
+                    let response = try await client.reserveSeat(accNo: auth.user.accNo, devId: candidate.devId, beginTime: beginTimestamp, endTime: endTimestamp, memo: memo, publicKey: key, cookieHeader: auth.cookieHeader, token: auth.user.token)
                     return makeRecord(planId: planId, kind: .seat, date: date, start: startTime, end: endTime, room: roomName, assigned: candidate.devName, success: true, uuid: response.uuid, message: response.message, reason: "优先座位")
                 } catch let error as LibraryError where error.isRetryableSeatConflict { lastConflict = error.localizedDescription; key = nil }
                 catch { return makeRecord(planId: planId, kind: .seat, date: date, start: startTime, end: endTime, room: roomName, assigned: candidate.devName, success: false, message: error.localizedDescription) }
@@ -281,10 +293,10 @@ final class LibraryStore: ObservableObject {
             if allowFallback {
                 let fresh = try await client.fetchSeats(roomId: roomId, date: date, cookieHeader: auth.cookieHeader, token: auth.user.token)
                 let anchor = candidates.first
-                let fallback = LibraryOpeningRule.nearestFallbackSeats(from: fresh, excludingDevIds: tried, anchorX: anchor?.xPercent, anchorY: anchor?.yPercent, anchorName: anchor?.devName, beginTime: date + " " + startTime, endTime: date + " " + endTime)
+                let fallback = LibraryOpeningRule.nearestFallbackSeats(from: fresh, excludingDevIds: tried, anchorX: anchor?.xPercent, anchorY: anchor?.yPercent, anchorName: anchor?.devName, beginTime: beginTimestamp, endTime: endTimestamp)
                 for seat in fallback.prefix(4) {
                     do {
-                        let response = try await client.reserveSeat(accNo: auth.user.accNo, devId: seat.devId, beginTime: date + " " + startTime, endTime: date + " " + endTime, memo: memo, publicKey: nil, cookieHeader: auth.cookieHeader, token: auth.user.token)
+                        let response = try await client.reserveSeat(accNo: auth.user.accNo, devId: seat.devId, beginTime: beginTimestamp, endTime: endTimestamp, memo: memo, publicKey: nil, cookieHeader: auth.cookieHeader, token: auth.user.token)
                         return makeRecord(planId: planId, kind: .seat, date: date, start: startTime, end: endTime, room: roomName, assigned: seat.devName, success: true, uuid: response.uuid, message: response.message, fallback: true, reason: "同室最近空位")
                     } catch let error as LibraryError where error.isRetryableSeatConflict { lastConflict = error.localizedDescription }
                     catch { return makeRecord(planId: planId, kind: .seat, date: date, start: startTime, end: endTime, room: roomName, assigned: seat.devName, success: false, message: error.localizedDescription, fallback: true, reason: "同室最近空位") }
@@ -296,11 +308,53 @@ final class LibraryStore: ObservableObject {
 
     private func executeStudyRoom(room: LibraryStudyRoom, date: String, startTime: String, endTime: String, memberAccNos: [Int], memberNames: [String], theme: String, memo: String, planId: String?) async -> LibraryExecutionRecord {
         isSubmitting = true; defer { isSubmitting = false }
+        let beginTimestamp = Self.formatTimestamp(date: date, time: startTime)
+        let endTimestamp = Self.formatTimestamp(date: date, time: endTime)
         do {
             let auth = try await ensureSession()
-            let response = try await client.reserveStudyRoom(accNo: auth.user.accNo, memberAccNos: memberAccNos, devId: room.devId, beginTime: date + " " + startTime, endTime: date + " " + endTime, theme: theme, memo: memo, cookieHeader: auth.cookieHeader, token: auth.user.token)
+            let response = try await client.reserveStudyRoom(accNo: auth.user.accNo, memberAccNos: memberAccNos, devId: room.devId, beginTime: beginTimestamp, endTime: endTimestamp, theme: theme, memo: memo, cookieHeader: auth.cookieHeader, token: auth.user.token)
             return makeRecord(planId: planId, kind: .studyRoom, date: date, start: startTime, end: endTime, room: room.roomName, assigned: memberNames.joined(separator: "、"), success: true, uuid: response.uuid, message: response.message)
         } catch { return makeRecord(planId: planId, kind: .studyRoom, date: date, start: startTime, end: endTime, room: room.roomName, assigned: memberNames.joined(separator: "、"), success: false, message: error.localizedDescription) }
+    }
+
+    private func recoverInterruptedPlans(now: Date = Date()) {
+        var changed = false
+        for index in plans.indices {
+            if plans[index].status == .running {
+                plans[index].status = .failed
+                plans[index].statusMessage = "应用中断，请核实官方预约记录"
+                changed = true
+            } else if plans[index].status == .prewarming {
+                if plans[index].plannedOpeningAt > now {
+                    plans[index].status = .scheduled
+                    plans[index].statusMessage = "等待开放"
+                } else {
+                    plans[index].status = .failed
+                    plans[index].statusMessage = "预热中断，请核实官方预约记录"
+                }
+                changed = true
+            }
+        }
+        if changed { persist() }
+    }
+
+    private static func formatTimestamp(date: String, time: String) -> String {
+        let trimmedTime = time.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedTime.contains(" ") { return trimmedTime }
+        let parts = trimmedTime.split(separator: ":")
+        let normalizedTime: String
+        if parts.count == 2 {
+            normalizedTime = "\(trimmedTime):00"
+        } else {
+            normalizedTime = trimmedTime
+        }
+        return "\(date.trimmingCharacters(in: .whitespacesAndNewlines)) \(normalizedTime)"
+    }
+
+    private static func reservationQueryDateRange(now: Date = Date()) -> (begin: String, end: String) {
+        let begin = BeijingTime.todayString(now: now.addingTimeInterval(-2 * 86_400))
+        let end = BeijingTime.todayString(now: now.addingTimeInterval(3 * 86_400))
+        return (begin, end)
     }
 
     private func scheduledStudyRoom(for plan: LibraryPlan) async -> LibraryStudyRoom? {

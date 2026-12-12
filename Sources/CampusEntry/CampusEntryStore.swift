@@ -266,12 +266,13 @@ final class CampusEntryStore: ObservableObject {
         if let visitor = visitor {
             let route: CampusEntryRoute = visitor.viaWebVPN ? .webVPN : .direct
             let cookie = route == .webVPN
-                ? WebVPNClient.mergeCookies(webVPN?.cookieHeader ?? "", visitor.cookieHeader)
+                ? WebVPNClient.normalizeCookieHeader("\(webVPN?.cookieHeader ?? ""); \(visitor.cookieHeader)")
                 : WebVPNClient.normalizeCookieHeader(visitor.cookieHeader)
             attempts.append((route, cookie))
         }
         if let webVPN = webVPN, !attempts.contains(where: { $0.route == .webVPN }) {
-            let cookie = WebVPNClient.mergeCookies(webVPN.cookieHeader, visitor?.cookieHeader ?? "")
+            let combined = visitor.map { "\(webVPN.cookieHeader); \($0.cookieHeader)" } ?? webVPN.cookieHeader
+            let cookie = WebVPNClient.normalizeCookieHeader(combined)
             attempts.append((.webVPN, cookie))
         }
         return attempts
