@@ -659,7 +659,7 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
 
         messy.campuses = []
         store.upsertProfile(messy)
-        XCTAssertEqual(store.profiles.first?.campuses, CampusLocation.allCases)
+        XCTAssertEqual(store.profiles.first?.campuses, [.hepingjie])
 
         let reloaded = CampusEntryStore(
             authProvider: auth,
