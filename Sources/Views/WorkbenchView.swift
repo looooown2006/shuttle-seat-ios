@@ -95,7 +95,7 @@ struct WorkbenchView: View {
             return ("提交中", .accent)
         }
         if let profile = campusEntryStore.defaultProfile,
-           campusEntryStore.hasSubmittedToday(profileId: profile.id, campus: profile.campus) {
+           campusEntryStore.hasSubmittedToday(profileId: profile.id, campuses: profile.campuses) {
             return ("今日已提交", .success)
         }
         let todayCount = campusEntryStore.todaySuccessfulRecords().count
@@ -126,7 +126,7 @@ struct WorkbenchView: View {
         } else {
             channel = "需登录访客或 WebVPN"
         }
-        return "\(title) · \(profile.campus.title)校区 · \(channel)"
+        return "\(title) · \(CampusLocation.formattedSummary(profile.campuses)) · \(channel)"
     }
 
     private func handleQuickCampusEntry() {
@@ -428,7 +428,7 @@ private struct WorkbenchCampusEntryHeroCard: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
-                        Text(profile.map { "\($0.campus.title)校区入校" } ?? "预约今日入校")
+                        Text(profile.map { "\(CampusLocation.formattedSummary($0.campuses))入校" } ?? "预约今日入校")
                             .font(.headline)
                         Spacer(minLength: 4)
                         StatusBadge(text: statusBadge.text, tone: statusBadge.tone)

@@ -9,7 +9,7 @@ struct CampusEntryView: View {
     @Binding var showWebVPNLogin: Bool
 
     @State private var selectedProfileId: String = ""
-    @State private var selectedCampus: CampusLocation = .hepingjie
+    @State private var selectedCampuses: Set<CampusLocation> = Set(CampusLocation.allCases)
     @State private var editorItem: ProfileEditorItem?
     @State private var pendingDeleteProfile: CampusEntryProfile?
     @State private var showClearRecordsConfirm = false
@@ -36,7 +36,7 @@ struct CampusEntryView: View {
             set: { newId in
                 selectedProfileId = newId
                 if let profile = campusEntryStore.profiles.first(where: { $0.id == newId }) {
-                    selectedCampus = profile.campus
+                    selectedCampuses = Set(CampusLocation.normalized(profile.campuses))
                 }
             }
         )
@@ -59,7 +59,7 @@ struct CampusEntryView: View {
                 CampusEntryQuickSubmitSection(
                     profiles: campusEntryStore.profiles,
                     selectedProfileId: safeProfileIdBinding,
-                    selectedCampus: $selectedCampus,
+                    selectedCampuses: $selectedCampuses,
                     autoDebounceEnabled: $campusEntryStore.autoDebounceEnabled,
                     isSubmitting: campusEntryStore.isSubmitting,
                     isVisitorAuthenticated: webVPNStore.isVisitorAuthenticated,
@@ -76,7 +76,7 @@ struct CampusEntryView: View {
                     isSyncing: campusEntryStore.isSyncingProfile,
                     onAdd: {
                         let initial = CampusEntryProfile(
-                            campus: selectedCampus,
+                            campuses: CampusLocation.normalized(Array(selectedCampuses)),
                             isDefault: campusEntryStore.profiles.isEmpty
                         )
                         editorItem = ProfileEditorItem(profile: initial, isNew: true)
@@ -125,7 +125,7 @@ struct CampusEntryView: View {
             }
             .onChange(of: selectedProfileId) { newId in
                 if let profile = campusEntryStore.profiles.first(where: { $0.id == newId }) {
-                    selectedCampus = profile.campus
+                    selectedCampuses = Set(CampusLocation.normalized(profile.campuses))
                 }
             }
             .sheet(item: $editorItem) { item in
@@ -135,7 +135,7 @@ struct CampusEntryView: View {
                 ) { updated in
                     campusEntryStore.upsertProfile(updated)
                     selectedProfileId = updated.id
-                    selectedCampus = updated.campus
+                    selectedCampuses = Set(CampusLocation.normalized(updated.campuses))
                 }
             }
             .alert(
@@ -178,13 +178,13 @@ struct CampusEntryView: View {
     private func syncSelection(with profiles: [CampusEntryProfile], applyDefaultCampus: Bool) {
         if let current = profiles.first(where: { $0.id == selectedProfileId }) {
             if applyDefaultCampus {
-                selectedCampus = current.campus
+                selectedCampuses = Set(CampusLocation.normalized(current.campuses))
             }
             return
         }
         if let fallback = profiles.first(where: { $0.isDefault }) ?? profiles.first {
             selectedProfileId = fallback.id
-            selectedCampus = fallback.campus
+            selectedCampuses = Set(CampusLocation.normalized(fallback.campuses))
         } else {
             selectedProfileId = ""
         }
@@ -192,10 +192,11 @@ struct CampusEntryView: View {
 
     private func submitSelectedEntry() {
         guard let profile = selectedProfile else { return }
+        let orderedCampuses = CampusLocation.normalized(Array(selectedCampuses))
         Task { @MainActor in
             _ = await campusEntryStore.submitEntry(
                 profileId: profile.id,
-                campusOverride: selectedCampus,
+                campusesOverride: orderedCampuses,
                 source: .app
             )
         }
@@ -208,9 +209,13 @@ struct CampusEntryView: View {
     }
 
     private func copyTriggerURL() {
-        UIPasteboard.general.string = "shuttleseat://campus-entry/book?campus=和平街"
+        let ordered = CampusLocation.normalized(Array(selectedCampuses))
+        let param = ordered.count == CampusLocation.allCases.count
+            ? "全部"
+            : ordered.map(\.title).joined(separator: ",")
+        UIPasteboard.general.string = "shuttleseat://campus-entry/book?campus=\(param)"
         copiedLink = true
-        campusEntryStore.setNotice("已复制 URL 触发链接")
+        campusEntryStore.setNotice("已复制 URL 触发链接（\(CampusLocation.formattedSummary(ordered))）")
     }
 }
 
@@ -264,7 +269,7 @@ private extension CampusEntryProfile {
 private struct CampusEntryQuickSubmitSection: View {
     let profiles: [CampusEntryProfile]
     @Binding var selectedProfileId: String
-    @Binding var selectedCampus: CampusLocation
+    @Binding var selectedCampuses: Set<CampusLocation>
     @Binding var autoDebounceEnabled: Bool
     let isSubmitting: Bool
     let isVisitorAuthenticated: Bool
@@ -312,24 +317,47 @@ private struct CampusEntryQuickSubmitSection: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("目标校区")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                HStack {
+                    Text("目标校区（可多选，已选 \(selectedCampuses.count) 个）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button(selectedCampuses.count == CampusLocation.allCases.count ? "仅和平街" : "全选三校区") {
+                        if selectedCampuses.count == CampusLocation.allCases.count {
+                            selectedCampuses = [.hepingjie]
+                        } else {
+                            selectedCampuses = Set(CampusLocation.allCases)
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(AppTheme.accent)
+                    .buttonStyle(.borderless)
+                }
                 HStack(spacing: 8) {
                     ForEach(CampusLocation.allCases) { campus in
-                        let isSelected = selectedCampus == campus
+                        let isSelected = selectedCampuses.contains(campus)
                         Button {
-                            selectedCampus = campus
+                            if isSelected {
+                                if selectedCampuses.count > 1 {
+                                    selectedCampuses.remove(campus)
+                                }
+                            } else {
+                                selectedCampuses.insert(campus)
+                            }
                         } label: {
-                            Text(campus.title)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(isSelected ? Color.white : Color.primary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                                .background(
-                                    isSelected ? AppTheme.accent : Color.secondary.opacity(0.14),
-                                    in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
-                                )
+                            HStack(spacing: 4) {
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                    .font(.caption)
+                                Text(campus.title)
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .foregroundStyle(isSelected ? Color.white : Color.primary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(
+                                isSelected ? AppTheme.accent : Color.secondary.opacity(0.14),
+                                in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
+                            )
                         }
                         .buttonStyle(.plain)
                     }
@@ -475,7 +503,7 @@ private struct CampusEntryProfileRow: View {
                     if profile.isDefault {
                         StatusBadge(text: "默认", tone: .accent)
                     }
-                    StatusBadge(text: profile.campus.title, tone: .neutral)
+                    StatusBadge(text: CampusLocation.formattedSummary(profile.campuses), tone: .neutral)
                 }
                 Text("\(profile.name.isEmpty ? "未填姓名" : profile.name) · \(CampusEntryMask.idCard(profile.idCard))")
                     .font(.caption.monospacedDigit())
@@ -629,7 +657,7 @@ private struct CampusEntryRecordRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Text("\(record.campus.title)校区")
+                Text(CampusLocation.formattedSummary(record.campuses))
                     .font(.subheadline.weight(.semibold))
                 if let profileTitle {
                     Text("· \(profileTitle)")
@@ -738,11 +766,53 @@ private struct CampusEntryProfileEditorSheet: View {
                 }
 
                 Section("入校偏好") {
-                    Picker("默认校区", selection: $draft.campus) {
-                        ForEach(CampusLocation.allCases) { campus in
-                            Text(campus.title).tag(campus)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("默认校区（可多选）")
+                                .font(.subheadline)
+                            Spacer()
+                            Button(draft.campuses.count == CampusLocation.allCases.count ? "仅和平街" : "全选三校区") {
+                                if draft.campuses.count == CampusLocation.allCases.count {
+                                    draft.campuses = [.hepingjie]
+                                } else {
+                                    draft.campuses = CampusLocation.allCases
+                                }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(AppTheme.accent)
+                            .buttonStyle(.borderless)
+                        }
+                        HStack(spacing: 8) {
+                            ForEach(CampusLocation.allCases) { campus in
+                                let isSelected = draft.campuses.contains(campus)
+                                Button {
+                                    var set = Set(draft.campuses)
+                                    if isSelected {
+                                        if set.count > 1 { set.remove(campus) }
+                                    } else {
+                                        set.insert(campus)
+                                    }
+                                    draft.campuses = CampusLocation.normalized(Array(set))
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                            .font(.caption)
+                                        Text(campus.title)
+                                            .font(.subheadline.weight(.semibold))
+                                    }
+                                    .foregroundStyle(isSelected ? Color.white : Color.primary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .background(
+                                        isSelected ? AppTheme.accent : Color.secondary.opacity(0.14),
+                                        in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
                     }
+                    .padding(.vertical, 2)
                     TextField("车牌号（选填）", text: $draft.licensePlate)
                         .textInputAutocapitalization(.characters)
                         .autocorrectionDisabled()

@@ -3,23 +3,35 @@ import Foundation
 import UserNotifications
 
 enum CampusLocationIntentOption: String, AppEnum {
+    case allCampuses
     case hepingjie
     case liangxiang
     case wangjing
+    case hepingjieAndLiangxiang
+    case hepingjieAndWangjing
+    case liangxiangAndWangjing
 
     static var typeDisplayRepresentation: TypeDisplayRepresentation = "校区"
 
     static var caseDisplayRepresentations: [CampusLocationIntentOption: DisplayRepresentation] = [
+        .allCampuses: "全部三校区",
         .hepingjie: "和平街校区",
         .liangxiang: "良乡校区",
-        .wangjing: "望京校区"
+        .wangjing: "望京校区",
+        .hepingjieAndLiangxiang: "和平街 + 良乡",
+        .hepingjieAndWangjing: "和平街 + 望京",
+        .liangxiangAndWangjing: "良乡 + 望京"
     ]
 
-    var campusLocation: CampusLocation {
+    var campusLocations: [CampusLocation] {
         switch self {
-        case .hepingjie: return .hepingjie
-        case .liangxiang: return .liangxiang
-        case .wangjing: return .wangjing
+        case .allCampuses: return CampusLocation.allCases
+        case .hepingjie: return [.hepingjie]
+        case .liangxiang: return [.liangxiang]
+        case .wangjing: return [.wangjing]
+        case .hepingjieAndLiangxiang: return [.hepingjie, .liangxiang]
+        case .hepingjieAndWangjing: return [.hepingjie, .wangjing]
+        case .liangxiangAndWangjing: return [.liangxiang, .wangjing]
         }
     }
 }
@@ -68,7 +80,7 @@ struct BookCampusEntryIntent: AppIntent {
 
         let outcome = await store.submitEntry(
             profileId: profile.id,
-            campusOverride: campus?.campusLocation,
+            campusesOverride: campus?.campusLocations,
             source: .shortcut,
             forceRepeat: forceRepeat
         )

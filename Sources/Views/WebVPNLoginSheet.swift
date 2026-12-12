@@ -1577,3 +1577,157 @@ private struct IsolatedPortalWebView: UIViewRepresentable {
         }
     }
 }
+
+// MARK: - Library CAS SSO Login Sheet
+
+struct LibraryLoginSheet: View {
+    @EnvironmentObject private var webVPNStore: WebVPNStore
+    @EnvironmentObject private var libraryStore: LibraryStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var isLoading = true
+    @State private var progress: Double = 0
+    @State private var loadError: String?
+    @State private var isVerifying = false
+    @State private var reloadSeq = 0
+    @State private var manualExtractSeq = 0
+    @State private var didComplete = false
+    @State private var pendingAutoCookieHeader: String?
+    @State private var verifyTask: Task<Void, Never>?
+
+    private var libraryEntryURL: URL {
+        WebVPNURLRewriter.targetBaseURL(for: .library, viaWebVPN: true)
+    }
+
+    private var seedCookies: [HTTPCookie] {
+        guard let header = webVPNStore.webVPNSession?.cookieHeader else { return [] }
+        return WebLoginHostGuard.makeHTTPCookies(from: header, domain: "webvpn.bucm.edu.cn")
+    }
+
+    var body: some View {
+        NavigationStack {
+            WebLoginContainerView(
+                tip: "进入图书馆页面完成统一身份认证后，将自动返回并加载平面图",
+                errorMessage: loadError,
+                isLoading: isLoading,
+                progress: progress,
+                isSaving: isVerifying,
+                onRetry: {
+                    loadError = nil
+                    isLoading = true
+                    progress = 0
+                    reloadSeq += 1
+                }
+            ) {
+                IsolatedPortalWebView(
+                    initialURL: libraryEntryURL,
+                    seedCookies: seedCookies,
+                    cookieDomain: "webvpn.bucm.edu.cn",
+                    reloadSeq: reloadSeq,
+                    manualExtractSeq: manualExtractSeq,
+                    isAuthenticatedURL: { url in
+                        WebVPNClient.isAuthenticatedWebVPNURL(url)
+                            && url.path.contains(WebVPNURLRewriter.encryptHost(WebVPNTargetHost.library.rawValue))
+                    },
+                    onLoadingChanged: { isLoading = $0 },
+                    onProgressChanged: { progress = $0 },
+                    onLoadError: { loadError = $0 },
+                    onCookiesExtracted: { cookieHeader, isManual in
+                        verifyAndComplete(cookieHeader: cookieHeader, isManual: isManual)
+                    }
+                )
+            }
+            .navigationTitle("授权登录图书馆")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .bottomBar) {
+                    Button {
+                        loadError = nil
+                        manualExtractSeq += 1
+                    } label: {
+                        Label("我已登录，继续", systemImage: "checkmark.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .disabled(isVerifying)
+                }
+            }
+            .task {
+                // Poll quietly every 2s because Wengine binds `ic-cookie` server-side after CAS SSO completes.
+                while !Task.isCancelled && !didComplete {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled, !didComplete, !isVerifying,
+                          let cookie = webVPNStore.webVPNSession?.cookieHeader, !cookie.isEmpty else { continue }
+                    if let result = try? await libraryStore.client.fetchUserInfo(cookieHeader: cookie) {
+                        guard !Task.isCancelled, !didComplete else { return }
+                        didComplete = true
+                        verifyTask?.cancel()
+                        libraryStore.markLibraryAuthenticated(user: result.user)
+                        dismiss()
+                        return
+                    }
+                }
+            }
+            .onDisappear {
+                verifyTask?.cancel()
+                verifyTask = nil
+                pendingAutoCookieHeader = nil
+            }
+        }
+    }
+
+    private func verifyAndComplete(cookieHeader: String, isManual: Bool) {
+        guard !didComplete else { return }
+        let merged = WebVPNClient.normalizeCookieHeader(
+            "\(webVPNStore.webVPNSession?.cookieHeader ?? ""); \(cookieHeader)"
+        )
+        guard !merged.isEmpty else {
+            if isManual {
+                loadError = "未读取到校园会话，请先在下方网页完成登录后重试"
+            }
+            return
+        }
+        if isVerifying {
+            if isManual {
+                verifyTask?.cancel()
+                pendingAutoCookieHeader = nil
+            } else {
+                pendingAutoCookieHeader = merged
+                return
+            }
+        }
+        isVerifying = true
+        loadError = nil
+        verifyTask?.cancel()
+        verifyTask = Task { @MainActor in
+            defer {
+                isVerifying = false
+                if !didComplete, !Task.isCancelled, let queued = pendingAutoCookieHeader {
+                    pendingAutoCookieHeader = nil
+                    if queued != merged {
+                        verifyAndComplete(cookieHeader: queued, isManual: false)
+                    }
+                }
+            }
+            do {
+                let result = try await libraryStore.client.fetchUserInfo(cookieHeader: merged)
+                guard !Task.isCancelled, !didComplete else { return }
+                if webVPNStore.webVPNSession != nil {
+                    webVPNStore.updateWebVPNCookieIfRefreshed(merged)
+                } else {
+                    webVPNStore.saveWebVPNSession(WebVPNSession(cookieHeader: merged))
+                }
+                didComplete = true
+                libraryStore.markLibraryAuthenticated(user: result.user)
+                dismiss()
+            } catch {
+                guard !Task.isCancelled, !didComplete else { return }
+                if isManual {
+                    loadError = "图书馆尚未完成认证，请在下方网页完成统一身份登录后再点击继续"
+                }
+            }
+        }
+    }
+}

@@ -24,6 +24,7 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var isSubmitting = false
     @Published private(set) var statusMessage = ""
     @Published private(set) var isError = false
+    @Published private(set) var needsLibraryAuth = false
     @Published private(set) var serverClockOffsetSeconds: TimeInterval = 0
 
     let client: LibraryClient
@@ -79,27 +80,55 @@ final class LibraryStore: ObservableObject {
     }
 
     func ensureSession() async throws -> (cookieHeader: String, user: LibraryUserInfo) {
-        if !(await authProvider.refreshWebVPNSessionIfNeeded()) { throw LibraryError.authRequired }
-        guard let session = authProvider.webVPNSession, !session.cookieHeader.isEmpty else { throw LibraryError.authRequired }
+        if !(await authProvider.refreshWebVPNSessionIfNeeded()) {
+            needsLibraryAuth = true
+            throw LibraryError.authRequired
+        }
+        guard let session = authProvider.webVPNSession, !session.cookieHeader.isEmpty else {
+            needsLibraryAuth = true
+            throw LibraryError.authRequired
+        }
         do {
             let result = try await client.fetchUserInfo(cookieHeader: session.cookieHeader)
             userInfo = result.user
             cachedToken = result.user.token
+            needsLibraryAuth = false
             if let serverDate = result.serverDate {
                 serverClockOffsetSeconds = min(30, max(-30, serverDate.timeIntervalSinceNow))
             }
             return (session.cookieHeader, result.user)
-        } catch LibraryError.tokenExpired {
-            guard await authProvider.refreshWebVPNSessionIfNeeded(),
-                  let refreshed = authProvider.webVPNSession else { throw LibraryError.authRequired }
-            let result = try await client.fetchUserInfo(cookieHeader: refreshed.cookieHeader)
-            userInfo = result.user
-            cachedToken = result.user.token
-            if let serverDate = result.serverDate {
-                serverClockOffsetSeconds = min(30, max(-30, serverDate.timeIntervalSinceNow))
+        } catch LibraryError.authRequired, LibraryError.tokenExpired {
+            // Try silent CAS SSO handshake first so WebVPN users don't have to re-authenticate manually.
+            do {
+                let bootstrappedCookie = try await client.bootstrapCASLogin(cookieHeader: session.cookieHeader)
+                authProvider.updateWebVPNCookieIfRefreshed(bootstrappedCookie)
+                let result = try await client.fetchUserInfo(cookieHeader: bootstrappedCookie)
+                userInfo = result.user
+                cachedToken = result.user.token
+                needsLibraryAuth = false
+                if let serverDate = result.serverDate {
+                    serverClockOffsetSeconds = min(30, max(-30, serverDate.timeIntervalSinceNow))
+                }
+                return (bootstrappedCookie, result.user)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch LibraryError.network(let message) {
+                throw LibraryError.network(message)
+            } catch LibraryError.authRequired, LibraryError.tokenExpired {
+                needsLibraryAuth = true
+                throw LibraryError.authRequired
+            } catch {
+                needsLibraryAuth = true
+                throw LibraryError.authRequired
             }
-            return (refreshed.cookieHeader, result.user)
         }
+    }
+
+    func markLibraryAuthenticated(user: LibraryUserInfo) {
+        userInfo = user
+        cachedToken = user.token
+        needsLibraryAuth = false
+        setNotice("图书馆已授权登录")
     }
 
     func refreshOverview() async {

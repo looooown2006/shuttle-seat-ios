@@ -49,6 +49,7 @@ private final class MockWebVPNAuth: WebVPNAuthProviding {
 
 private final class MockCampusURLProtocol: URLProtocol {
     static var handler: ((URLRequest) throws -> (Int, Data))?
+    static var headersProvider: ((URLRequest) -> [String: String])?
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -60,11 +61,15 @@ private final class MockCampusURLProtocol: URLProtocol {
         }
         do {
             let (status, data) = try handler(request)
+            var headers = Self.headersProvider?(request) ?? [:]
+            if headers["Content-Type"] == nil {
+                headers["Content-Type"] = "application/json; charset=utf-8"
+            }
             let response = HTTPURLResponse(
                 url: url,
                 statusCode: status,
                 httpVersion: "HTTP/1.1",
-                headerFields: ["Content-Type": "application/json; charset=utf-8"]
+                headerFields: headers
             )!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
@@ -86,11 +91,13 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
             .appendingPathComponent("campus-library-tests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         MockCampusURLProtocol.handler = nil
+        MockCampusURLProtocol.headersProvider = nil
         UserDefaults.standard.removeObject(forKey: Self.debounceKey)
     }
 
     override func tearDownWithError() throws {
         MockCampusURLProtocol.handler = nil
+        MockCampusURLProtocol.headersProvider = nil
         UserDefaults.standard.removeObject(forKey: Self.debounceKey)
         if let tempDir = tempDir {
             try? FileManager.default.removeItem(at: tempDir)
@@ -574,5 +581,280 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
 
         reloaded.toggleFavoriteSeat(roomId: 10, devId: 1001)
         XCTAssertFalse(reloaded.isFavoriteSeat(roomId: 10, devId: 1001))
+    }
+
+    // MARK: - 5. Multi-Campus & Library CAS SSO Recovery
+
+    func testBuildFormDataJSONAllSevenCampusCombinations() throws {
+        let startData = CampusEntryStartData(
+            formId: "260",
+            departmentId: 42,
+            departmentName: "信息中心",
+            name: "测试",
+            idCardType: "身份证",
+            idCard: "110101199901011234",
+            mobile: "13800138000",
+            genderOptions: CampusEntryFormOption.fallbackGenderOptions,
+            campusOptions: CampusEntryFormOption.fallbackCampusOptions
+        )
+        let profile = CampusEntryProfile(id: "p-multi", name: "测试", campuses: CampusLocation.allCases)
+        let start = Date(timeIntervalSince1970: 1_797_091_200)
+        let end = start.addingTimeInterval(24 * 3600)
+
+        let combos: [([CampusLocation], [String])] = [
+            ([.hepingjie], ["2"]),
+            ([.liangxiang], ["1"]),
+            ([.wangjing], ["3"]),
+            ([.hepingjie, .liangxiang], ["2", "1"]),
+            ([.hepingjie, .wangjing], ["2", "3"]),
+            ([.liangxiang, .wangjing], ["1", "3"]),
+            ([.wangjing, .hepingjie, .liangxiang, .hepingjie], ["2", "1", "3"])
+        ]
+
+        for (campuses, expectedValues) in combos {
+            let jsonString = try CampusEntryClient.buildFormDataJSON(
+                startData: startData,
+                profile: profile,
+                campuses: campuses,
+                startDate: start,
+                endDate: end
+            )
+            let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(jsonString.utf8)) as? [String: Any])
+            let form = try XCTUnwrap(root["260"] as? [String: Any])
+            let checkbox = try XCTUnwrap(form["Checkbox_15"] as? [[String: Any]])
+            let values = checkbox.compactMap { $0["value"] as? String }
+            XCTAssertEqual(values, expectedValues)
+            XCTAssertTrue(checkbox.allSatisfy { ($0["defaultChecked"] as? Bool) == true })
+        }
+    }
+
+    @MainActor
+    func testCampusEntryLegacySingleCampusCodableAndUpsertNormalization() throws {
+        let legacyProfileJSON = """
+        {"id":"legacy-1","label":"旧档案","name":"甲","idCardType":"身份证","idCard":"110101199901010011","mobile":"13800001111","genderValue":"1","campus":"liangxiang","licensePlate":"","reason":"办事","isDefault":true}
+        """
+        let decodedProfile = try JSONDecoder().decode(CampusEntryProfile.self, from: Data(legacyProfileJSON.utf8))
+        XCTAssertEqual(decodedProfile.campuses, [.liangxiang])
+        XCTAssertEqual(decodedProfile.campus, .liangxiang)
+
+        let legacyRecordJSON = """
+        {"id":"rec-1","profileId":"legacy-1","profileLabel":"旧档案","campus":"wangjing","entryDate":"2026-12-12","submittedAt":1797091200,"source":"app","route":"webVPN","status":"submitted","message":"ok"}
+        """
+        let decodedRecord = try JSONDecoder().decode(CampusEntryRecord.self, from: Data(legacyRecordJSON.utf8))
+        XCTAssertEqual(decodedRecord.campuses, [.wangjing])
+        XCTAssertEqual(decodedRecord.campus, .wangjing)
+
+        let vault = MockStoreVault()
+        let auth = MockWebVPNAuth()
+        let store = CampusEntryStore(
+            authProvider: auth,
+            client: makeMockCampusClient(),
+            vault: vault,
+            stateDirectory: tempDir,
+            registerBridge: false
+        )
+        var messy = CampusEntryProfile(id: "norm-1", label: "乱序", name: "乙", campuses: [.wangjing, .hepingjie, .wangjing])
+        store.upsertProfile(messy)
+        XCTAssertEqual(store.profiles.first?.campuses, [.hepingjie, .wangjing])
+
+        messy.campuses = []
+        store.upsertProfile(messy)
+        XCTAssertEqual(store.profiles.first?.campuses, CampusLocation.allCases)
+
+        let reloaded = CampusEntryStore(
+            authProvider: auth,
+            client: makeMockCampusClient(),
+            vault: vault,
+            stateDirectory: tempDir,
+            registerBridge: false
+        )
+        XCTAssertEqual(reloaded.profiles.first?.campuses, store.profiles.first?.campuses)
+    }
+
+    @MainActor
+    func testCampusEntryMultiCampusDebounceAndDeepLinks() async {
+        let vault = MockStoreVault()
+        let auth = MockWebVPNAuth()
+        auth.visitorSession = CampusVisitorSession(cookieHeader: "JSESSIONID=mock", viaWebVPN: false)
+        let store = CampusEntryStore(
+            authProvider: auth,
+            client: makeMockCampusClient(),
+            vault: vault,
+            stateDirectory: tempDir,
+            registerBridge: false
+        )
+        store.upsertProfile(CampusEntryProfile(
+            id: "prof-mc",
+            label: "多校区",
+            name: "赵六",
+            idCard: "110101199901010099",
+            mobile: "13500135000",
+            campuses: CampusLocation.allCases,
+            isDefault: true
+        ))
+
+        var submitCalls = 0
+        MockCampusURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/app-check") { return (200, self.jsonData(["e": "OK", "d": ["eligible": true]])) }
+            if path.hasSuffix("/get-start-department") { return (200, self.jsonData(["e": "OK", "d": ["id": 7, "name": "访客"]])) }
+            if path.hasSuffix("/form/start-data") { return (200, self.jsonData(["e": "OK", "d": ["formId": "260"]])) }
+            if path.hasSuffix("/app/save") { submitCalls += 1; return (200, self.jsonData(["e": "OK", "d": ["id": "s-\(submitCalls)"]])) }
+            if path.hasSuffix("/app/start") { return (200, self.jsonData(["e": "OK", "d": [:]])) }
+            throw URLError(.badURL)
+        }
+
+        let fixedNow = Date(timeIntervalSince1970: 1_797_091_200)
+        _ = await store.submitEntry(campusesOverride: [.hepingjie], source: .app, now: fixedNow)
+        _ = await store.submitEntry(campusesOverride: [.liangxiang], source: .app, now: fixedNow)
+        XCTAssertEqual(submitCalls, 2)
+
+        // Union of today's records covers [.hepingjie, .liangxiang] -> debounced with 0 network calls.
+        let unionCovered = await store.submitEntry(campusesOverride: [.hepingjie, .liangxiang], source: .shortcut, now: fixedNow)
+        guard case .alreadySubmitted = unionCovered else {
+            XCTFail("Expected union-covered debounce, got \(unionCovered)")
+            return
+        }
+        XCTAssertEqual(submitCalls, 2)
+
+        // Superset including .wangjing is NOT covered -> must submit.
+        let superset = await store.submitEntry(campusesOverride: CampusLocation.allCases, source: .shortcut, now: fixedNow)
+        guard case .success(let allRecord) = superset else {
+            XCTFail("Expected superset submission to proceed, got \(superset)")
+            return
+        }
+        XCTAssertEqual(allRecord.campuses, CampusLocation.allCases)
+        XCTAssertEqual(submitCalls, 3)
+
+        // Multi-campus deep links + invalid empty/unknown tokens rejected with zero network calls.
+        let beforeDeepLinks = submitCalls
+        for bad in [
+            "shuttleseat://campus-entry/book?campus=%E5%92%8C%E5%B9%B3%E8%A1%97,",
+            "shuttleseat://campus-entry/book?campus=%E5%92%8C%E5%B9%B3%E8%A1%97,unknown",
+            "shuttleseat://campus-entry/book?campus=%E5%92%8C%E5%B9%B3%E8%A1%97&campus=%E8%89%AF%E4%B9%A1"
+        ] {
+            let handled = await store.handleDeepLink(URL(string: bad)!)
+            XCTAssertFalse(handled)
+        }
+        XCTAssertEqual(submitCalls, beforeDeepLinks)
+
+        let multiURL = URL(string: "shuttleseat://campus-entry/book?campus=%E5%92%8C%E5%B9%B3%E8%A1%97,%E8%89%AF%E4%B9%A1&force=1")!
+        XCTAssertTrue(await store.handleDeepLink(multiURL))
+        XCTAssertEqual(store.records.first?.campuses, [.hepingjie, .liangxiang])
+
+        let allURL = URL(string: "shuttleseat://campus-entry/book?campus=%E5%85%A8%E9%83%A8&force=1")!
+        XCTAssertTrue(await store.handleDeepLink(allURL))
+        XCTAssertEqual(store.records.first?.campuses, CampusLocation.allCases)
+    }
+
+    @MainActor
+    func testLibraryBootstrapCASLoginAndEnsureSessionRecovery() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.protocolClasses = [MockCampusURLProtocol.self]
+        let mockClient = LibraryClient(session: URLSession(configuration: config))
+
+        let auth = MockWebVPNAuth()
+        auth.webVPNSession = WebVPNSession(cookieHeader: "wengine_vpn_ticketwebvpn_bucm_edu_cn=initial-ticket")
+        let store = LibraryStore(
+            authProvider: auth,
+            client: mockClient,
+            stateDirectory: tempDir,
+            autoStartScheduler: false,
+            enableNotifications: false
+        )
+
+        var userInfoCalls = 0
+        var casHopVisited = false
+        MockCampusURLProtocol.headersProvider = { request in
+            let url = request.url?.absoluteString ?? ""
+            if url.contains("/cas/login") {
+                return [
+                    "Location": "https://kjyy.bucm.edu.cn/#/home",
+                    "Set-Cookie": "wengine_vpn_ticketwebvpn_bucm_edu_cn=refreshed-ticket; Path=/; Secure"
+                ]
+            }
+            return [:]
+        }
+        MockCampusURLProtocol.handler = { request in
+            let url = request.url?.absoluteString ?? ""
+            if url.contains("/ic-web/auth/userInfo") {
+                userInfoCalls += 1
+                if userInfoCalls == 1 {
+                    return (200, self.jsonData(["code": 30001, "message": "未登录"]))
+                }
+                XCTAssertTrue(request.value(forHTTPHeaderField: "Cookie")?.contains("refreshed-ticket") == true)
+                return (200, self.jsonData([
+                    "code": 0,
+                    "data": [
+                        "accNo": 10086,
+                        "pid": "2024001",
+                        "logonName": "2024001",
+                        "trueName": "北中医同学",
+                        "token": "tok-sso-ok"
+                    ]
+                ]))
+            }
+            if url.contains("/ic-web/auth/address") {
+                return (200, self.jsonData([
+                    "code": 0,
+                    "data": "https://cas.bucm.edu.cn/cas/login?service=https%3A%2F%2Fkjyy.bucm.edu.cn"
+                ]))
+            }
+            if url.contains("/cas/login") {
+                XCTAssertEqual(request.url?.host, "webvpn.bucm.edu.cn")
+                casHopVisited = true
+                return (302, Data())
+            }
+            return (200, Data("OK".utf8))
+        }
+
+        let recovered = try await store.ensureSession()
+        XCTAssertTrue(casHopVisited)
+        XCTAssertEqual(recovered.user.token, "tok-sso-ok")
+        XCTAssertFalse(store.needsLibraryAuth)
+        XCTAssertTrue(auth.webVPNSession?.cookieHeader.contains("refreshed-ticket") == true)
+
+        // Network timeout during SSO must NOT misclassify as needsLibraryAuth = true.
+        MockCampusURLProtocol.headersProvider = nil
+        MockCampusURLProtocol.handler = { request in
+            let url = request.url?.absoluteString ?? ""
+            if url.contains("/ic-web/auth/userInfo") {
+                return (200, self.jsonData(["code": 30001, "message": "未登录"]))
+            }
+            if url.contains("/ic-web/auth/address") {
+                throw URLError(.timedOut)
+            }
+            return (200, Data())
+        }
+        do {
+            _ = try await store.ensureSession()
+            XCTFail("Expected network error")
+        } catch LibraryError.network {
+            XCTAssertFalse(store.needsLibraryAuth)
+        }
+
+        // Untrusted external redirect host must fail auth and NEVER receive cookies.
+        MockCampusURLProtocol.headersProvider = nil
+        MockCampusURLProtocol.handler = { request in
+            let url = request.url?.absoluteString ?? ""
+            if url.contains("evil.example") {
+                XCTFail("Must never send request or cookies to untrusted host")
+            }
+            if url.contains("/ic-web/auth/userInfo") {
+                return (200, self.jsonData(["code": 30001, "message": "未登录"]))
+            }
+            if url.contains("/ic-web/auth/address") {
+                return (200, self.jsonData(["code": 0, "data": "https://evil.example/steal"]))
+            }
+            return (200, Data())
+        }
+        do {
+            _ = try await store.ensureSession()
+            XCTFail("Expected authRequired")
+        } catch LibraryError.authRequired {
+            XCTAssertTrue(store.needsLibraryAuth)
+        }
     }
 }

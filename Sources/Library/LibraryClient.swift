@@ -88,6 +88,129 @@ final class LibraryClient {
         return (user, Self.parseHTTPDate(response.value(forHTTPHeaderField: "Date")))
     }
 
+    /// Triggers official `loginMode: 2` CAS SSO (`/ic-web/auth/address`) using the existing WebVPN session
+    /// so Wengine binds the backend `ic-cookie` without forcing manual login when CAS TGC is still active.
+    func bootstrapCASLogin(cookieHeader: String, viaWebVPN: Bool = true) async throws -> String {
+        let normalized = WebVPNClient.normalizeCookieHeader(cookieHeader)
+        guard !normalized.isEmpty else { throw LibraryError.authRequired }
+        let directRoot = "https://\(WebVPNTargetHost.library.rawValue)"
+        let (object, _) = try await request(
+            "auth/address",
+            query: [
+                URLQueryItem(name: "finalAddress", value: directRoot),
+                URLQueryItem(name: "errPageUrl", value: "\(directRoot)/#/error"),
+                URLQueryItem(name: "manager", value: "false"),
+                URLQueryItem(name: "consoleType", value: "16")
+            ],
+            cookieHeader: normalized,
+            viaWebVPN: viaWebVPN
+        )
+        let libraryBaseURL = WebVPNURLRewriter.targetBaseURL(for: .library, viaWebVPN: viaWebVPN)
+        guard let rawTarget = (object["data"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawTarget.isEmpty,
+              var currentURL = Self.resolveSSOTargetURL(rawTarget, relativeTo: libraryBaseURL, viaWebVPN: viaWebVPN) else {
+            throw LibraryError.authRequired
+        }
+
+        let cookieHost = viaWebVPN ? "webvpn.bucm.edu.cn" : WebVPNTargetHost.library.rawValue
+        var currentCookie = normalized
+        var previousReferer = libraryBaseURL.absoluteString
+
+        // Follow redirects manually on `session` so every hop is host-validated, rewritten through WebVPN
+        // when required, and testable via injected URLSession/URLProtocol without extra cookie stores.
+        for _ in 0..<8 {
+            try Task.checkCancellation()
+            var ssoRequest = URLRequest(url: currentURL)
+            ssoRequest.httpMethod = "GET"
+            ssoRequest.setValue(previousReferer, forHTTPHeaderField: "Referer")
+            if currentURL.host?.lowercased() == cookieHost, !currentCookie.isEmpty {
+                ssoRequest.setValue(currentCookie, forHTTPHeaderField: "Cookie")
+            }
+
+            let urlResponse: URLResponse
+            do {
+                (_, urlResponse) = try await session.data(for: ssoRequest)
+            } catch {
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                    throw CancellationError()
+                }
+                throw LibraryError.network("图书馆 SSO 网络请求失败，请稍后重试")
+            }
+
+            guard let response = urlResponse as? HTTPURLResponse else {
+                throw LibraryError.invalidResponse
+            }
+
+            if let responseURL = response.url, responseURL.host?.lowercased() == cookieHost {
+                var headers: [String: String] = [:]
+                for (key, value) in response.allHeaderFields {
+                    if let keyString = key as? String, let valueString = value as? String {
+                        headers[keyString] = valueString
+                    }
+                }
+                let setCookies = HTTPCookie.cookies(withResponseHeaderFields: headers, for: responseURL)
+                    .filter { cookie in
+                        let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                        return domain == cookieHost
+                    }
+                if !setCookies.isEmpty {
+                    let appended = setCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+                    currentCookie = WebVPNClient.normalizeCookieHeader("\(currentCookie); \(appended)")
+                }
+            }
+
+            guard (300..<400).contains(response.statusCode) else {
+                break
+            }
+            guard let location = response.value(forHTTPHeaderField: "Location")?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !location.isEmpty,
+                  let nextURL = Self.resolveSSOTargetURL(location, relativeTo: currentURL, viaWebVPN: viaWebVPN) else {
+                throw LibraryError.authRequired
+            }
+            previousReferer = currentURL.absoluteString
+            currentURL = nextURL
+        }
+
+        return currentCookie.isEmpty ? normalized : currentCookie
+    }
+
+    static func resolveSSOTargetURL(_ raw: String, relativeTo baseURL: URL, viaWebVPN: Bool) -> URL? {
+        guard let url = URL(string: raw, relativeTo: baseURL)?.absoluteURL,
+              url.user == nil,
+              url.password == nil,
+              let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return nil
+        }
+        if viaWebVPN {
+            if host == "webvpn.bucm.edu.cn" {
+                guard scheme == "https", url.port == nil || url.port == 443 else { return nil }
+                return url
+            }
+            guard host.hasSuffix(".bucm.edu.cn"),
+                  scheme == "http" || scheme == "https" else {
+                return nil
+            }
+            let path = url.path.isEmpty ? "/" : url.path
+            return WebVPNURLRewriter.proxyURL(
+                scheme: scheme,
+                host: host,
+                port: url.port,
+                path: path,
+                query: url.query
+            )
+        } else {
+            guard scheme == "https",
+                  host.hasSuffix(".bucm.edu.cn"),
+                  url.port == nil || url.port == 443 else {
+                return nil
+            }
+            return url
+        }
+    }
+
     func fetchSeatMenu(cookieHeader: String, token: String, viaWebVPN: Bool = true) async throws -> [LibraryFloor] {
         let (object, _) = try await request("seatMenu", cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
         return try decode(list(object["data"]))

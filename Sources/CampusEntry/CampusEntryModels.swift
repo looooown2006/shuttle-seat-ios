@@ -27,6 +27,25 @@ enum CampusLocation: String, Codable, CaseIterable, Identifiable {
         case .wangjing: return "3"
         }
     }
+
+    static func normalized(_ list: [CampusLocation]) -> [CampusLocation] {
+        var result: [CampusLocation] = []
+        for campus in allCases where list.contains(campus) {
+            result.append(campus)
+        }
+        return result.isEmpty ? [.hepingjie] : result
+    }
+
+    static func formattedSummary(_ list: [CampusLocation]) -> String {
+        let ordered = normalized(list)
+        if ordered.count == allCases.count {
+            return "全部三校区"
+        }
+        if ordered.count == 1 {
+            return "\(ordered[0].title)校区"
+        }
+        return ordered.map(\.title).joined(separator: " / ")
+    }
 }
 
 struct CampusEntryProfile: Codable, Identifiable, Equatable {
@@ -37,22 +56,178 @@ struct CampusEntryProfile: Codable, Identifiable, Equatable {
     var idCard: String = ""
     var mobile: String = ""
     var genderValue: String = "1"
-    var campus: CampusLocation = .liangxiang
+    var campuses: [CampusLocation] = [.liangxiang]
     var licensePlate: String = ""
     var reason: String = "入校办事"
     var isDefault: Bool = false
+
+    var campus: CampusLocation {
+        get { campuses.first ?? .liangxiang }
+        set { campuses = [newValue] }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, name, idCardType, idCard, mobile, genderValue, campuses, campus, licensePlate, reason, isDefault
+    }
+
+    init(
+        id: String = UUID().uuidString,
+        label: String = "",
+        name: String = "",
+        idCardType: String = "身份证",
+        idCard: String = "",
+        mobile: String = "",
+        genderValue: String = "1",
+        campus: CampusLocation = .liangxiang,
+        campuses: [CampusLocation]? = nil,
+        licensePlate: String = "",
+        reason: String = "入校办事",
+        isDefault: Bool = false
+    ) {
+        self.id = id
+        self.label = label
+        self.name = name
+        self.idCardType = idCardType
+        self.idCard = idCard
+        self.mobile = mobile
+        self.genderValue = genderValue
+        self.campuses = CampusLocation.normalized(campuses ?? [campus])
+        self.licensePlate = licensePlate
+        self.reason = reason
+        self.isDefault = isDefault
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        idCardType = try c.decodeIfPresent(String.self, forKey: .idCardType) ?? "身份证"
+        idCard = try c.decodeIfPresent(String.self, forKey: .idCard) ?? ""
+        mobile = try c.decodeIfPresent(String.self, forKey: .mobile) ?? ""
+        genderValue = try c.decodeIfPresent(String.self, forKey: .genderValue) ?? "1"
+        if let decodedList = try c.decodeIfPresent([CampusLocation].self, forKey: .campuses), !decodedList.isEmpty {
+            campuses = CampusLocation.normalized(decodedList)
+        } else if let legacy = try c.decodeIfPresent(CampusLocation.self, forKey: .campus) {
+            campuses = [legacy]
+        } else {
+            campuses = [.liangxiang]
+        }
+        licensePlate = try c.decodeIfPresent(String.self, forKey: .licensePlate) ?? ""
+        reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? "入校办事"
+        isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        let normalized = CampusLocation.normalized(campuses)
+        try c.encode(id, forKey: .id)
+        try c.encode(label, forKey: .label)
+        try c.encode(name, forKey: .name)
+        try c.encode(idCardType, forKey: .idCardType)
+        try c.encode(idCard, forKey: .idCard)
+        try c.encode(mobile, forKey: .mobile)
+        try c.encode(genderValue, forKey: .genderValue)
+        try c.encode(normalized, forKey: .campuses)
+        try c.encode(normalized[0], forKey: .campus)
+        try c.encode(licensePlate, forKey: .licensePlate)
+        try c.encode(reason, forKey: .reason)
+        try c.encode(isDefault, forKey: .isDefault)
+    }
 }
 
 struct CampusEntryRecord: Codable, Identifiable, Equatable {
     var id: String = UUID().uuidString
     var profileId: String
-    var campus: CampusLocation
+    var campuses: [CampusLocation]
     var day: String
     var submittedAt: Date
     var sessionId: String?
     var route: CampusEntryRoute
     var source: CampusEntrySource
     var status: CampusEntryRecordStatus
+
+    var campus: CampusLocation {
+        get { campuses.first ?? .hepingjie }
+        set { campuses = [newValue] }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, profileId, campuses, campus, day, submittedAt, sessionId, route, source, status
+    }
+
+    init(
+        id: String = UUID().uuidString,
+        profileId: String,
+        campus: CampusLocation,
+        day: String,
+        submittedAt: Date,
+        sessionId: String?,
+        route: CampusEntryRoute,
+        source: CampusEntrySource,
+        status: CampusEntryRecordStatus
+    ) {
+        self.init(
+            id: id, profileId: profileId, campuses: [campus], day: day,
+            submittedAt: submittedAt, sessionId: sessionId, route: route, source: source, status: status
+        )
+    }
+
+    init(
+        id: String = UUID().uuidString,
+        profileId: String,
+        campuses: [CampusLocation],
+        day: String,
+        submittedAt: Date,
+        sessionId: String?,
+        route: CampusEntryRoute,
+        source: CampusEntrySource,
+        status: CampusEntryRecordStatus
+    ) {
+        self.id = id
+        self.profileId = profileId
+        self.campuses = CampusLocation.normalized(campuses)
+        self.day = day
+        self.submittedAt = submittedAt
+        self.sessionId = sessionId
+        self.route = route
+        self.source = source
+        self.status = status
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        profileId = try c.decode(String.self, forKey: .profileId)
+        if let decodedList = try c.decodeIfPresent([CampusLocation].self, forKey: .campuses), !decodedList.isEmpty {
+            campuses = CampusLocation.normalized(decodedList)
+        } else if let legacy = try c.decodeIfPresent(CampusLocation.self, forKey: .campus) {
+            campuses = [legacy]
+        } else {
+            campuses = [.hepingjie]
+        }
+        day = try c.decode(String.self, forKey: .day)
+        submittedAt = try c.decode(Date.self, forKey: .submittedAt)
+        sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        route = try c.decode(CampusEntryRoute.self, forKey: .route)
+        source = try c.decode(CampusEntrySource.self, forKey: .source)
+        status = try c.decode(CampusEntryRecordStatus.self, forKey: .status)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        let normalized = CampusLocation.normalized(campuses)
+        try c.encode(id, forKey: .id)
+        try c.encode(profileId, forKey: .profileId)
+        try c.encode(normalized, forKey: .campuses)
+        try c.encode(normalized[0], forKey: .campus)
+        try c.encode(day, forKey: .day)
+        try c.encode(submittedAt, forKey: .submittedAt)
+        try c.encodeIfPresent(sessionId, forKey: .sessionId)
+        try c.encode(route, forKey: .route)
+        try c.encode(source, forKey: .source)
+        try c.encode(status, forKey: .status)
+    }
 }
 
 enum CampusEntrySource: String, Codable {

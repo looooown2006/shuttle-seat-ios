@@ -260,16 +260,31 @@ final class CampusEntryClient {
         startData: CampusEntryStartData, profile: CampusEntryProfile, campus: CampusLocation,
         startDate: Date, endDate: Date
     ) throws -> String {
+        try buildFormDataJSON(
+            startData: startData, profile: profile, campuses: [campus],
+            startDate: startDate, endDate: endDate
+        )
+    }
+
+    static func buildFormDataJSON(
+        startData: CampusEntryStartData, profile: CampusEntryProfile, campuses: [CampusLocation],
+        startDate: Date, endDate: Date
+    ) throws -> String {
         func preferred(_ value: String, _ fallback: String) -> String {
             return value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? fallback : value
         }
         let name = preferred(profile.name, startData.name)
         let idCard = preferred(profile.idCard, startData.idCard)
         let mobile = preferred(profile.mobile, startData.mobile)
+        let normalizedCampuses = CampusLocation.normalized(campuses)
+        let matchedLocations = normalizedCampuses.compactMap { loc in
+            startData.campusOptions.first(where: { $0.value == loc.formValue })
+        }
         guard [name, idCard, mobile].allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
               !startData.formId.isEmpty,
               let gender = startData.genderOptions.first(where: { $0.value == profile.genderValue }),
-              let location = startData.campusOptions.first(where: { $0.value == campus.formValue }) else {
+              !matchedLocations.isEmpty,
+              matchedLocations.count == normalizedCampuses.count else {
             throw CampusEntryError.invalidProfile
         }
         let start = floor(startDate.timeIntervalSince1970 * 1000)
@@ -279,7 +294,7 @@ final class CampusEntryClient {
         let fields: [String: Any] = [
             "User_5": name, "User_46": preferred(profile.idCardType, startData.idCardType),
             "User_7": idCard, "Radio_10": try gender.selectedJSON(), "User_12": mobile,
-            "Checkbox_15": [try location.selectedJSON()], "Input_13": profile.licensePlate,
+            "Checkbox_15": try matchedLocations.map { try $0.selectedJSON() }, "Input_13": profile.licensePlate,
             "Input_17": profile.reason, "CalendarRange_20": [Int64(start), Int64(end)],
             "RepeatTable_22": [Any]()
         ]
@@ -303,12 +318,22 @@ final class CampusEntryClient {
         profile: CampusEntryProfile, campus: CampusLocation, route: CampusEntryRoute, cookieHeader: String,
         now: Date = Date(), durationHours: Int = 24
     ) async throws -> String {
+        try await submitApplication(
+            profile: profile, campuses: [campus], route: route, cookieHeader: cookieHeader,
+            now: now, durationHours: durationHours
+        )
+    }
+
+    func submitApplication(
+        profile: CampusEntryProfile, campuses: [CampusLocation], route: CampusEntryRoute, cookieHeader: String,
+        now: Date = Date(), durationHours: Int = 24
+    ) async throws -> String {
         guard durationHours > 0 else { throw CampusEntryError.invalidDateRange }
         let eligibility = try await checkAppEligible(route: route, cookieHeader: cookieHeader)
         guard eligibility.eligible else { throw CampusEntryError.applicationUnavailable }
         let startData = try await fetchStartData(route: route, cookieHeader: cookieHeader)
         let formData = try Self.buildFormDataJSON(
-            startData: startData, profile: profile, campus: campus, startDate: now,
+            startData: startData, profile: profile, campuses: campuses, startDate: now,
             endDate: now.addingTimeInterval(Double(durationHours) * 3600)
         )
         let saved = try await requestJSON(

@@ -131,6 +131,7 @@ struct LibraryView: View {
     @State private var studyMemo: String = ""
 
     @State private var showClearHistoryConfirm = false
+    @State private var showLibraryLogin = false
 
     init(showWebVPNLogin: Binding<Bool>) {
         self._showWebVPNLogin = showWebVPNLogin
@@ -219,6 +220,14 @@ struct LibraryView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if webVPNStore.isWebVPNAuthenticated {
+                    if libraryStore.needsLibraryAuth || libraryStore.userInfo == nil {
+                        ToolbarItem(placement: .navigationBarLeading) {
+                            Button("授权登录") {
+                                showLibraryLogin = true
+                            }
+                            .font(.subheadline.weight(.semibold))
+                        }
+                    }
                     ToolbarItem(placement: .navigationBarTrailing) {
                         Button {
                             Task { await refreshCurrentMode() }
@@ -232,6 +241,15 @@ struct LibraryView: View {
                         .disabled(isRefreshingAny)
                     }
                 }
+            }
+            .sheet(isPresented: $showLibraryLogin, onDismiss: {
+                guard webVPNStore.isWebVPNAuthenticated else { return }
+                Task {
+                    await libraryStore.refreshOverview()
+                    await syncInitialSelectionsAndLoad()
+                }
+            }) {
+                LibraryLoginSheet()
             }
             .confirmationDialog(
                 "确认清理所有历史记录？",
@@ -345,6 +363,56 @@ struct LibraryView: View {
 
     // MARK: - Authenticated Main Container
 
+    private var libraryAuthPromptCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Image(systemName: "person.badge.shield.checkmark.fill")
+                    .font(.title2)
+                    .foregroundStyle(AppTheme.warning)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("需要完成图书馆单点登录")
+                        .font(.subheadline.weight(.semibold))
+                    Text("已登录 WebVPN，但图书馆系统尚未绑定会话，点击下方按钮即可一键授权进入。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            HStack(spacing: 10) {
+                Button {
+                    showLibraryLogin = true
+                } label: {
+                    PrimaryActionButtonLabel(
+                        title: "登录 / 授权图书馆",
+                        icon: "building.columns.fill"
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AppTheme.accent)
+
+                Button {
+                    showWebVPNLogin = true
+                } label: {
+                    Text("重登 WebVPN")
+                        .font(.subheadline.weight(.medium))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            AppTheme.warning.opacity(0.10),
+            in: RoundedRectangle(cornerRadius: AppTheme.cardRadius, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: AppTheme.cardRadius, style: .continuous)
+                .stroke(AppTheme.warning.opacity(0.32), lineWidth: 1)
+        )
+    }
+
     private var authenticatedContentView: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
@@ -353,8 +421,15 @@ struct LibraryView: View {
                 if !libraryStore.statusMessage.isEmpty {
                     NoticeBanner(
                         message: libraryStore.statusMessage,
-                        isError: libraryStore.isError
+                        isError: libraryStore.isError,
+                        actionTitle: libraryStore.needsLibraryAuth ? "去登录图书馆" : nil,
+                        action: libraryStore.needsLibraryAuth ? { showLibraryLogin = true } : nil
                     )
+                }
+
+                if libraryStore.needsLibraryAuth
+                    || (libraryStore.userInfo == nil && !libraryStore.isLoadingMenu && libraryStore.floors.isEmpty) {
+                    libraryAuthPromptCard
                 }
 
                 switch selectedMode {

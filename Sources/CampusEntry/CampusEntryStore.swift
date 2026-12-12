@@ -72,6 +72,7 @@ final class CampusEntryStore: ObservableObject {
         profile.genderValue = profile.genderValue.trimmingCharacters(in: .whitespacesAndNewlines)
         profile.licensePlate = profile.licensePlate.trimmingCharacters(in: .whitespacesAndNewlines)
         profile.reason = profile.reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        profile.campuses = CampusLocation.normalized(profile.campuses)
 
         var updated = profiles
         if let index = updated.firstIndex(where: { $0.id == profile.id }) {
@@ -130,10 +131,18 @@ final class CampusEntryStore: ObservableObject {
     func hasSubmittedToday(
         profileId: String, campus: CampusLocation, now: Date = Date()
     ) -> Bool {
+        hasSubmittedToday(profileId: profileId, campuses: [campus], now: now)
+    }
+
+    func hasSubmittedToday(
+        profileId: String, campuses: [CampusLocation], now: Date = Date()
+    ) -> Bool {
         let day = BeijingTime.todayString(now: now)
-        return records.contains {
-            $0.profileId == profileId && $0.campus == campus && $0.day == day && $0.status == .submitted
-        }
+        let requested = Set(CampusLocation.normalized(campuses))
+        let covered = records
+            .filter { $0.profileId == profileId && $0.day == day && $0.status == .submitted }
+            .reduce(into: Set<CampusLocation>()) { $0.formUnion($1.campuses) }
+        return !requested.isEmpty && requested.isSubset(of: covered)
     }
 
     func todaySuccessfulRecords(now: Date = Date()) -> [CampusEntryRecord] {
@@ -144,6 +153,7 @@ final class CampusEntryStore: ObservableObject {
     func submitEntry(
         profileId: String? = nil,
         campusOverride: CampusLocation? = nil,
+        campusesOverride: [CampusLocation]? = nil,
         source: CampusEntrySource = .app,
         forceRepeat: Bool = false,
         now: Date = Date()
@@ -155,11 +165,19 @@ final class CampusEntryStore: ObservableObject {
             setNotice(message, error: true)
             return .failure(message)
         }
-        let campus = campusOverride ?? profile.campus
+        let targetCampuses: [CampusLocation]
+        if let list = campusesOverride, !list.isEmpty {
+            targetCampuses = CampusLocation.normalized(list)
+        } else if let single = campusOverride {
+            targetCampuses = [single]
+        } else {
+            targetCampuses = CampusLocation.normalized(profile.campuses)
+        }
         let day = BeijingTime.todayString(now: now)
         if autoDebounceEnabled && !forceRepeat,
+           hasSubmittedToday(profileId: profile.id, campuses: targetCampuses, now: now),
            let existing = records.first(where: {
-               $0.profileId == profile.id && $0.campus == campus && $0.day == day && $0.status == .submitted
+               $0.profileId == profile.id && $0.day == day && $0.status == .submitted
            }) {
             let outcome = CampusEntryOutcome.alreadySubmitted(existing)
             setNotice(outcome.message)
@@ -177,12 +195,12 @@ final class CampusEntryStore: ObservableObject {
                 let sessionId: String
                 do {
                     sessionId = try await self.client.submitApplication(
-                        profile: profile, campus: campus, route: route, cookieHeader: cookie, now: now
+                        profile: profile, campuses: targetCampuses, route: route, cookieHeader: cookie, now: now
                     )
                 } catch let error as CampusEntryError {
                     if case .submissionUnknown(let sessionId) = error {
                         let record = CampusEntryRecord(
-                            profileId: profile.id, campus: campus, day: day, submittedAt: now,
+                            profileId: profile.id, campuses: targetCampuses, day: day, submittedAt: now,
                             sessionId: sessionId, route: route, source: source, status: .unknown
                         )
                         let outcome = CampusEntryOutcome.resultUnknown(
@@ -195,7 +213,7 @@ final class CampusEntryStore: ObservableObject {
                     throw error
                 }
                 let record = CampusEntryRecord(
-                    profileId: profile.id, campus: campus, day: day, submittedAt: now,
+                    profileId: profile.id, campuses: targetCampuses, day: day, submittedAt: now,
                     sessionId: sessionId, route: route, source: source, status: .submitted
                 )
                 let outcome = CampusEntryOutcome.success(record)
@@ -228,13 +246,28 @@ final class CampusEntryStore: ObservableObject {
         for key in ["campus", "profile", "force"] {
             guard items.filter({ $0.name == key }).count <= 1 else { return false }
         }
-        var campus: CampusLocation?
+        var campuses: [CampusLocation]?
         if let item = items.first(where: { $0.name == "campus" }) {
-            switch item.value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-            case "和平街", "和平街校区", "hepingjie": campus = .hepingjie
-            case "良乡", "良乡校区", "liangxiang": campus = .liangxiang
-            case "望京", "望京校区", "wangjing": campus = .wangjing
-            default: return false
+            let rawValue = item.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let lowered = rawValue.lowercased()
+            if ["all", "全部", "全部校区", "全部三校区", "三校区"].contains(lowered) {
+                campuses = CampusLocation.allCases
+            } else {
+                let tokens = rawValue
+                    .replacingOccurrences(of: "，", with: ",")
+                    .split(separator: ",", omittingEmptySubsequences: false)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                guard !tokens.isEmpty else { return false }
+                var parsed: [CampusLocation] = []
+                for token in tokens {
+                    switch token {
+                    case "和平街", "和平街校区", "hepingjie": parsed.append(.hepingjie)
+                    case "良乡", "良乡校区", "liangxiang": parsed.append(.liangxiang)
+                    case "望京", "望京校区", "wangjing": parsed.append(.wangjing)
+                    default: return false
+                    }
+                }
+                campuses = CampusLocation.normalized(parsed)
             }
         }
         var profileId: String?
@@ -249,7 +282,7 @@ final class CampusEntryStore: ObservableObject {
             forceRepeat = item.value == "1"
         }
         _ = await submitEntry(
-            profileId: profileId, campusOverride: campus, source: .deepLink, forceRepeat: forceRepeat
+            profileId: profileId, campusesOverride: campuses, source: .deepLink, forceRepeat: forceRepeat
         )
         return true
     }
