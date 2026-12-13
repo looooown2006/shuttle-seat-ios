@@ -124,7 +124,7 @@ final class CampusEntryStore: ObservableObject {
             profile.isDefault = true
             upsertProfile(profile)
         } catch {
-            setNotice(Self.failureMessage(error), error: true)
+            setNotice(Self.failureMessage(error, hasVisitorSession: authProvider.visitorSession != nil), error: true)
         }
     }
 
@@ -222,7 +222,7 @@ final class CampusEntryStore: ObservableObject {
                 return outcome
             }
         } catch {
-            let message = Self.failureMessage(error)
+            let message = Self.failureMessage(error, hasVisitorSession: authProvider.visitorSession != nil)
             setNotice(message, error: true)
             return .failure(message)
         }
@@ -366,8 +366,22 @@ final class CampusEntryStore: ObservableObject {
         try data.write(to: url, options: .atomic)
     }
 
-    private static func failureMessage(_ error: Error) -> String {
+    private static func failureMessage(_ error: Error, hasVisitorSession: Bool = true) -> String {
         if let error = error as? CampusEntryError {
+            if !hasVisitorSession {
+                switch error {
+                case .authenticationRequired:
+                    return "请先完成「访客微信会话」扫码登录（预约入校为校外访客通道，仅登录 WebVPN 无法提交）。"
+                case .applicationUnavailable(let detail):
+                    let trimmed = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if !trimmed.isEmpty {
+                        return "入校平台未接受此申请：\(trimmed)（请确认已完成「访客微信会话」扫码登录）"
+                    }
+                    return "入校平台未接受此申请，请先完成「访客微信会话」扫码登录（仅登录 WebVPN 无法提交校外入校通道）。"
+                default:
+                    break
+                }
+            }
             return error.localizedDescription
         }
         return "入校操作未完成，请检查登录与网络后重试。"

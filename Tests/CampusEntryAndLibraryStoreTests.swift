@@ -622,8 +622,16 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
             let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(jsonString.utf8)) as? [String: Any])
             let form = try XCTUnwrap(root["260"] as? [String: Any])
             let checkbox = try XCTUnwrap(form["Checkbox_15"] as? [[String: Any]])
-            let values = checkbox.compactMap { $0["value"] as? String }
+            let values = checkbox.compactMap { item -> String? in
+                if let str = item["value"] as? String { return str }
+                if let num = item["value"] as? NSNumber { return num.stringValue }
+                return nil
+            }
             XCTAssertEqual(values, expectedValues)
+            if let wangjingItem = checkbox.first(where: { ($0["name"] as? String) == "望京" }) {
+                XCTAssertTrue(wangjingItem["value"] is NSNumber && !(wangjingItem["value"] is String))
+                XCTAssertEqual((wangjingItem["value"] as? NSNumber)?.intValue, 3)
+            }
             XCTAssertTrue(checkbox.allSatisfy { ($0["defaultChecked"] as? Bool) == true })
         }
     }
@@ -858,5 +866,230 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
         } catch LibraryError.authRequired {
             XCTAssertTrue(store.needsLibraryAuth)
         }
+    }
+
+    // MARK: - 6. CampusEntry Real HAR Schema, UN_AUTH & Server Error Propagation
+
+    func testCampusEntryStartDataIgnoresFormAuthAndPreservesIntegerCampusValue() async throws {
+        let client = makeMockCampusClient()
+        MockCampusURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/get-start-department") {
+                return (200, self.jsonData(["e": "OK", "m": "", "d": ["id": 2093, "name": "校外用户"]]))
+            }
+            if path.hasSuffix("/form/start-data") {
+                let realLikePayload: [String: Any] = [
+                    "e": "OK",
+                    "m": "",
+                    "d": [
+                        "form_auth": [
+                            "260": [
+                                "User_5": "sn",
+                                "User_7": "sn",
+                                "User_12": "sn",
+                                "User_46": "sn",
+                                "Radio_10": "qy",
+                                "Checkbox_15": "qy"
+                            ]
+                        ],
+                        "form_data": [
+                            "260": [
+                                "User_5": "真实姓名",
+                                "User_7": "110101200001011234",
+                                "User_12": "13800138000",
+                                "User_46": "身份证"
+                            ]
+                        ],
+                        "forms": [
+                            [
+                                "id": 260,
+                                "config": [
+                                    "plugins": [
+                                        "plugins": [
+                                            "Radio_10": [
+                                                "attr": [
+                                                    "data": [
+                                                        "options": [
+                                                            ["_id": "live-male", "name": "男", "value": "1"],
+                                                            ["_id": "live-female", "name": "女", "value": "2"]
+                                                        ]
+                                                    ]
+                                                ]
+                                            ],
+                                            "Checkbox_15": [
+                                                "attr": [
+                                                    "data": [
+                                                        "options": [
+                                                            ["_id": "live-lx", "name": "良乡", "value": "1", "maxSelectCount": 0],
+                                                            ["_id": "live-hpj", "name": "和平街", "value": "2"],
+                                                            ["_id": "live-wj", "name": "望京", "value": 3]
+                                                        ]
+                                                    ]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+                return (200, self.jsonData(realLikePayload))
+            }
+            throw URLError(.badURL)
+        }
+
+        let startData = try await client.fetchStartData(route: .direct, cookieHeader: "process_uid=1; process_vd=abc")
+        XCTAssertEqual(startData.formId, "260")
+        XCTAssertEqual(startData.departmentId, 2093)
+        XCTAssertEqual(startData.name, "真实姓名")
+        XCTAssertEqual(startData.idCardType, "身份证")
+        XCTAssertEqual(startData.idCard, "110101200001011234")
+        XCTAssertEqual(startData.mobile, "13800138000")
+        XCTAssertEqual(startData.genderOptions.first?._id, "live-male")
+        XCTAssertEqual(startData.campusOptions.map(\._id), ["live-lx", "live-hpj", "live-wj"])
+
+        let blankProfile = CampusEntryProfile(
+            id: "p-live",
+            name: "",
+            idCardType: "",
+            idCard: "",
+            mobile: "",
+            genderValue: "1",
+            campuses: CampusLocation.allCases
+        )
+        let fractionalStart = Date(timeIntervalSince1970: 1_797_091_200.789)
+        let fractionalEnd = fractionalStart.addingTimeInterval(24 * 3600)
+        let jsonString = try CampusEntryClient.buildFormDataJSON(
+            startData: startData,
+            profile: blankProfile,
+            campuses: CampusLocation.allCases,
+            startDate: fractionalStart,
+            endDate: fractionalEnd
+        )
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(jsonString.utf8)) as? [String: Any])
+        let form = try XCTUnwrap(root["260"] as? [String: Any])
+        XCTAssertEqual(form["User_5"] as? String, "真实姓名")
+        XCTAssertEqual(form["User_46"] as? String, "身份证")
+        let range = try XCTUnwrap(form["CalendarRange_20"] as? [NSNumber]).map(\.int64Value)
+        XCTAssertEqual(range, [1_797_091_200_000, 1_797_177_600_000])
+        let checkbox = try XCTUnwrap(form["Checkbox_15"] as? [[String: Any]])
+        let wj = try XCTUnwrap(checkbox.first(where: { ($0["_id"] as? String) == "live-wj" }))
+        XCTAssertEqual((wj["value"] as? NSNumber)?.intValue, 3)
+        XCTAssertFalse(wj["value"] is String)
+    }
+
+    @MainActor
+    func testCampusEntryUnAuthAndServerErrorDetailsPropagation() async throws {
+        let client = makeMockCampusClient()
+
+        // 1. app-check returning UN_AUTH must throw authenticationRequired (not applicationUnavailable).
+        MockCampusURLProtocol.handler = { _ in
+            return (200, self.jsonData(["e": "UN_AUTH", "m": "请先登录", "d": [:]]))
+        }
+        do {
+            _ = try await client.checkAppEligible(route: .direct, cookieHeader: "process_uid=expired")
+            XCTFail("Expected authenticationRequired on UN_AUTH")
+        } catch CampusEntryError.authenticationRequired {
+            // Expected
+        }
+
+        // 2. app-check returning is_apply == 0 with msg must surface server msg.
+        MockCampusURLProtocol.handler = { _ in
+            return (200, self.jsonData(["e": "OK", "m": "", "d": ["is_apply": 0, "msg": "仅限校外人员发起"]]))
+        }
+        do {
+            _ = try await client.submitApplication(
+                profile: CampusEntryProfile(id: "p1", name: "甲", idCard: "110101200001011234", mobile: "13800138000"),
+                campuses: [.hepingjie],
+                route: .direct,
+                cookieHeader: "process_uid=1"
+            )
+            XCTFail("Expected applicationUnavailable with detail")
+        } catch CampusEntryError.applicationUnavailable(let detail) {
+            XCTAssertEqual(detail, "仅限校外人员发起")
+        }
+
+        // 3. app/save returning FORM_VALIDATE_ERROR must surface mapped field reason.
+        MockCampusURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/app-check") { return (200, self.jsonData(["e": "OK", "d": ["is_apply": 1, "msg": ""]])) }
+            if path.hasSuffix("/get-start-department") { return (200, self.jsonData(["e": "OK", "d": ["id": 2093, "name": "校外用户"]])) }
+            if path.hasSuffix("/form/start-data") { return (200, self.jsonData(["e": "OK", "d": ["formId": "260"]])) }
+            if path.hasSuffix("/app/save") {
+                return (200, self.jsonData([
+                    "e": "FORM_VALIDATE_ERROR",
+                    "m": "",
+                    "d": [["key": "Input_13", "type": "FORMAT", "message": "请输入正确的车牌号"]]
+                ]))
+            }
+            throw URLError(.badURL)
+        }
+        do {
+            _ = try await client.submitApplication(
+                profile: CampusEntryProfile(id: "p1", name: "甲", idCard: "110101200001011234", mobile: "13800138000", licensePlate: "bad"),
+                campuses: [.hepingjie],
+                route: .direct,
+                cookieHeader: "process_uid=1"
+            )
+            XCTFail("Expected applicationUnavailable on FORM_VALIDATE_ERROR")
+        } catch CampusEntryError.applicationUnavailable(let detail) {
+            XCTAssertEqual(detail, "车牌号：请输入正确的车牌号")
+        }
+
+        // 4. WebVPN-only store without visitorSession gives explicit visitor QR guidance.
+        let vault = MockStoreVault()
+        let auth = MockWebVPNAuth()
+        auth.webVPNSession = WebVPNSession(cookieHeader: "wengine_vpn_ticketwebvpn_bucm_edu_cn=student-only")
+        let store = CampusEntryStore(
+            authProvider: auth,
+            client: client,
+            vault: vault,
+            stateDirectory: tempDir,
+            registerBridge: false
+        )
+        store.upsertProfile(CampusEntryProfile(
+            id: "p-student",
+            name: "测试",
+            idCard: "110101200001011234",
+            mobile: "13800138000",
+            campuses: [.hepingjie],
+            isDefault: true
+        ))
+        MockCampusURLProtocol.handler = { _ in
+            return (200, self.jsonData(["e": "UN_AUTH", "m": "未登录", "d": [:]]))
+        }
+        let outcome = await store.submitEntry(source: .shortcut)
+        guard case .failure(let message) = outcome else {
+            XCTFail("Expected failure outcome, got \(outcome)")
+            return
+        }
+        XCTAssertTrue(message.contains("访客微信会话"))
+        XCTAssertEqual(outcome.message, message)
+
+        // 5. fetchCampusEntrySessions parses /newservice/site/session/list rows.
+        MockCampusURLProtocol.handler = { request in
+            XCTAssertTrue(request.url?.path.hasSuffix("/newservice/site/session/list") == true)
+            return (200, self.jsonData([
+                "e": "OK",
+                "m": "",
+                "d": [
+                    "list": [
+                        [
+                            "id": 261022753,
+                            "app": ["id": 177, "name": ["zh": "来访人员自助预约入校申请"]],
+                            "created": "2026-12-12 14:00:53",
+                            "status": 4,
+                            "curr_nodes": "已完成"
+                        ]
+                    ]
+                ]
+            ]))
+        }
+        let sessions = try await client.fetchCampusEntrySessions(route: .direct, cookieHeader: "process_uid=1")
+        XCTAssertEqual(sessions.count, 1)
+        XCTAssertEqual(sessions[0].id, 261022753)
+        XCTAssertEqual(sessions[0].appId, 177)
+        XCTAssertEqual(sessions[0].statusText, "已完成")
     }
 }

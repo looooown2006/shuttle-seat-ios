@@ -209,14 +209,25 @@ final class CampusEntryClient {
         return try Self.parseBaseInfo(object["d"])
     }
 
+    private static let authErrorCodes: Set<String> = [
+        "401", "403", "UN_AUTH", "AUTH_ERROR", "SITE_AUTH_ERROR",
+        "NOT_LOGIN", "NO_LOGIN", "UNAUTHORIZED", "LOGIN_REQUIRED"
+    ]
+    private static let matterRefererPath = "newservice/fe/taskCenter/matterApplication?app_id=177"
+
     func checkAppEligible(route: CampusEntryRoute, cookieHeader: String) async throws -> (eligible: Bool, message: String) {
         let object = try await requestJSON(
             path: "/newservice/site/app/app-check", route: route, cookieHeader: cookieHeader,
-            query: [URLQueryItem(name: "app_id", value: "177")], requireOK: false
+            query: [URLQueryItem(name: "app_id", value: "177")],
+            refererPath: Self.matterRefererPath, requireOK: false
         )
+        let errorCode = Self.string(object["e"])?.uppercased() ?? ""
+        if Self.authErrorCodes.contains(errorCode) {
+            throw CampusEntryError.authenticationRequired
+        }
         let payload = object["d"] as? [String: Any] ?? [:]
-        let message = Self.string(payload["message"] ?? payload["msg"] ?? object["m"] ?? object["message"] ?? object["msg"]) ?? ""
-        if Self.string(object["e"]) != "OK" { return (false, message) }
+        let message = Self.extractErrorDetail(from: object)
+        if errorCode != "OK" { return (false, message) }
         let value = payload["is_apply"] ?? payload["eligible"] ?? payload["check"] ?? payload["status"] ?? payload["result"] ?? object["d"]
         if let bool = value as? Bool { return (bool, message) }
         if let text = Self.string(value)?.lowercased(), ["0", "1", "true", "false"].contains(text) {
@@ -228,7 +239,8 @@ final class CampusEntryClient {
     func fetchStartDepartment(route: CampusEntryRoute, cookieHeader: String) async throws -> (id: Int, name: String) {
         let object = try await requestJSON(
             path: "/newservice/site/user/get-start-department", route: route, cookieHeader: cookieHeader,
-            query: [URLQueryItem(name: "app_id", value: "177")]
+            query: [URLQueryItem(name: "app_id", value: "177")],
+            refererPath: Self.matterRefererPath
         )
         let payload = (object["d"] as? [String: Any]) ?? (object["d"] as? [[String: Any]])?.first
         guard let department = payload, let id = Self.integer(department["id"] ?? department["department_id"]) else {
@@ -241,18 +253,53 @@ final class CampusEntryClient {
         let department = try await fetchStartDepartment(route: route, cookieHeader: cookieHeader)
         let object = try await requestJSON(
             path: "/newservice/site/form/start-data", route: route, cookieHeader: cookieHeader,
-            query: [URLQueryItem(name: "app_id", value: "177"), URLQueryItem(name: "department_id", value: String(department.id))]
+            query: [URLQueryItem(name: "app_id", value: "177"), URLQueryItem(name: "department_id", value: String(department.id))],
+            refererPath: Self.matterRefererPath
         )
         guard let payload = Self.container(object["d"]) else { throw CampusEntryError.invalidResponse }
-        let form = Self.find("form", in: payload)
-        let formID = Self.string(Self.find("formId", in: payload) ?? Self.find("form_id", in: payload))
-            ?? Self.string((form as? [String: Any])?["id"]) ?? "260"
+        let payloadDict = payload as? [String: Any] ?? [:]
+        // Strip form_auth before generic fallback lookups so permission codes ("sn"/"qy") never shadow real values or options.
+        let sanitizedPayload: Any = {
+            guard var dict = payload as? [String: Any] else { return payload }
+            dict.removeValue(forKey: "form_auth")
+            return dict
+        }()
+        let forms = (Self.container(payloadDict["forms"]) as? [[String: Any]]) ?? []
+        let primaryForm = forms.first ?? (Self.container(payloadDict["form"]) as? [String: Any])
+        let formID = Self.string(primaryForm?["id"])
+            ?? Self.string(Self.find("formId", in: sanitizedPayload) ?? Self.find("form_id", in: sanitizedPayload))
+            ?? "260"
+        let resolvedFormID = formID.isEmpty ? "260" : formID
+
+        let formDataRoot = Self.container(payloadDict["form_data"]) as? [String: Any]
+        let prefillSource: Any
+        if let scopedFormData = formDataRoot?[resolvedFormID] {
+            prefillSource = scopedFormData
+        } else if let formDataRoot {
+            prefillSource = formDataRoot
+        } else {
+            prefillSource = sanitizedPayload
+        }
+
+        let primaryConfig = Self.container(primaryForm?["config"]) as? [String: Any]
+        let outerPlugins = Self.container(primaryConfig?["plugins"]) as? [String: Any]
+        let pluginSource: Any
+        if let innerPlugins = Self.container(outerPlugins?["plugins"]) {
+            pluginSource = innerPlugins
+        } else if let outerPlugins {
+            pluginSource = outerPlugins
+        } else if let primaryForm {
+            pluginSource = primaryForm
+        } else {
+            pluginSource = sanitizedPayload
+        }
+
         return CampusEntryStartData(
-            formId: formID.isEmpty ? "260" : formID, departmentId: department.id, departmentName: department.name,
-            name: Self.prefill("User_5", in: payload), idCardType: Self.prefill("User_46", in: payload),
-            idCard: Self.prefill("User_7", in: payload), mobile: Self.prefill("User_12", in: payload),
-            genderOptions: try Self.options("Radio_10", in: payload, fallback: CampusEntryFormOption.fallbackGenderOptions),
-            campusOptions: try Self.options("Checkbox_15", in: payload, fallback: CampusEntryFormOption.fallbackCampusOptions)
+            formId: resolvedFormID, departmentId: department.id, departmentName: department.name,
+            name: Self.prefill("User_5", in: prefillSource), idCardType: Self.prefill("User_46", in: prefillSource),
+            idCard: Self.prefill("User_7", in: prefillSource), mobile: Self.prefill("User_12", in: prefillSource),
+            genderOptions: try Self.options("Radio_10", in: pluginSource, fallback: CampusEntryFormOption.fallbackGenderOptions),
+            campusOptions: try Self.options("Checkbox_15", in: pluginSource, fallback: CampusEntryFormOption.fallbackCampusOptions)
         )
     }
 
@@ -287,15 +334,17 @@ final class CampusEntryClient {
               matchedLocations.count == normalizedCampuses.count else {
             throw CampusEntryError.invalidProfile
         }
-        let start = floor(startDate.timeIntervalSince1970 * 1000)
-        let end = floor(endDate.timeIntervalSince1970 * 1000)
-        guard start.isFinite, end.isFinite, start >= 1_000_000_000_000,
-              end <= 9_999_999_999_999, end > start else { throw CampusEntryError.invalidDateRange }
+        let startSec = floor(startDate.timeIntervalSince1970)
+        let endSec = floor(endDate.timeIntervalSince1970)
+        guard startSec.isFinite, endSec.isFinite, startSec >= 1_000_000_000,
+              endSec <= 9_999_999_999, endSec > startSec else { throw CampusEntryError.invalidDateRange }
+        let start = Int64(startSec) * 1000
+        let end = Int64(endSec) * 1000
         let fields: [String: Any] = [
             "User_5": name, "User_46": preferred(profile.idCardType, startData.idCardType),
             "User_7": idCard, "Radio_10": try gender.selectedJSON(), "User_12": mobile,
             "Checkbox_15": try matchedLocations.map { try $0.selectedJSON() }, "Input_13": profile.licensePlate,
-            "Input_17": profile.reason, "CalendarRange_20": [Int64(start), Int64(end)],
+            "Input_17": profile.reason, "CalendarRange_20": [start, end],
             "RepeatTable_22": [Any]()
         ]
         let data = try JSONSerialization.data(withJSONObject: [startData.formId: fields], options: [.sortedKeys])
@@ -330,7 +379,10 @@ final class CampusEntryClient {
     ) async throws -> String {
         guard durationHours > 0 else { throw CampusEntryError.invalidDateRange }
         let eligibility = try await checkAppEligible(route: route, cookieHeader: cookieHeader)
-        guard eligibility.eligible else { throw CampusEntryError.applicationUnavailable }
+        guard eligibility.eligible else {
+            let detail = eligibility.message.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw CampusEntryError.applicationUnavailable(detail: detail.isEmpty ? nil : detail)
+        }
         let startData = try await fetchStartData(route: route, cookieHeader: cookieHeader)
         let formData = try Self.buildFormDataJSON(
             startData: startData, profile: profile, campuses: campuses, startDate: now,
@@ -338,7 +390,8 @@ final class CampusEntryClient {
         )
         let saved = try await requestJSON(
             path: "/newservice/site/app/save", route: route, cookieHeader: cookieHeader,
-            fields: [("app_id", "177"), ("department_id", String(startData.departmentId)), ("form_data", formData), ("load_id[]", "0")]
+            fields: [("app_id", "177"), ("department_id", String(startData.departmentId)), ("form_data", formData), ("load_id[]", "0")],
+            refererPath: Self.matterRefererPath
         )
         guard let payload = saved["d"] as? [String: Any], let sessId = Self.string(payload["id"]), !sessId.isEmpty else {
             throw CampusEntryError.invalidResponse
@@ -346,7 +399,8 @@ final class CampusEntryClient {
         do {
             _ = try await requestJSON(
                 path: "/newservice/site/app/start", route: route, cookieHeader: cookieHeader,
-                fields: [("sess_id", sessId), ("data", "{}")]
+                fields: [("sess_id", sessId), ("data", "{}")],
+                refererPath: Self.matterRefererPath
             )
         } catch let error as CampusEntryError {
             switch error {
@@ -357,6 +411,32 @@ final class CampusEntryClient {
             throw CampusEntryError.submissionUnknown(sessionId: sessId)
         }
         return sessId
+    }
+
+    func fetchCampusEntrySessions(route: CampusEntryRoute, cookieHeader: String) async throws -> [WorkflowLaunchSummary] {
+        let object = try await requestJSON(
+            path: "/newservice/site/session/list", route: route, cookieHeader: cookieHeader,
+            query: [URLQueryItem(name: "app_id", value: "177"), URLQueryItem(name: "status", value: "0")],
+            refererPath: Self.matterRefererPath
+        )
+        let payload = object["d"] as? [String: Any]
+        guard let rows = (payload?["list"] as? [[String: Any]]) ?? (object["d"] as? [[String: Any]]) else {
+            throw CampusEntryError.invalidResponse
+        }
+        return try rows.map { row in
+            let app = row["app"] as? [String: Any] ?? [:]
+            let appNameObj = app["name"] as? [String: Any]
+            guard let id = Self.integer(row["id"]) else { throw CampusEntryError.invalidResponse }
+            let appId = Self.integer(row["appId"] ?? row["app_id"] ?? app["id"]) ?? 177
+            let appName = Self.string(appNameObj?["zh"] ?? app["name"] ?? row["appName"] ?? row["app_name"]) ?? "来访人员自助预约入校申请"
+            let currNodes = Self.string(row["curr_nodes"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let statusFallback = Self.integer(row["status"]) == 4 ? "已完成" : (Self.string(row["status"]) ?? "")
+            return WorkflowLaunchSummary(
+                id: id, appId: appId, appName: appName,
+                created: Self.string(row["created"] ?? row["created_at"]) ?? "",
+                statusText: currNodes.isEmpty ? statusFallback : currNodes
+            )
+        }
     }
 
     func fetchMyLaunches(route: CampusEntryRoute, cookieHeader: String) async throws -> [WorkflowLaunchSummary] {
@@ -386,7 +466,8 @@ final class CampusEntryClient {
 
     private func requestData(
         path: String, route: CampusEntryRoute, cookieHeader: String? = nil,
-        query: [URLQueryItem] = [], fields: [(String, String)]? = nil, using transport: URLSession? = nil
+        query: [URLQueryItem] = [], fields: [(String, String)]? = nil,
+        refererPath: String = "newservice/fe/site/m_portalHome", using transport: URLSession? = nil
     ) async throws -> Data {
         let base = Self.baseURL(route)
         var components = URLComponents(url: base.appendingPathComponent(String(path.drop(while: { $0 == "/" }))), resolvingAgainstBaseURL: false)
@@ -397,7 +478,9 @@ final class CampusEntryClient {
         request.timeoutInterval = 20
         request.setValue("application/json, */*", forHTTPHeaderField: "Accept")
         request.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
-        request.setValue(base.appendingPathComponent("newservice/fe/site/m_portalHome").absoluteString, forHTTPHeaderField: "Referer")
+        let baseString = base.absoluteString.hasSuffix("/") ? base.absoluteString : base.absoluteString + "/"
+        let cleanRefererPath = refererPath.hasPrefix("/") ? String(refererPath.dropFirst()) : refererPath
+        request.setValue(baseString + cleanRefererPath, forHTTPHeaderField: "Referer")
         if let cookieHeader = cookieHeader {
             let normalized = WebVPNClient.normalizeCookieHeader(cookieHeader)
             guard !normalized.isEmpty else { throw CampusEntryError.authenticationRequired }
@@ -438,19 +521,66 @@ final class CampusEntryClient {
     private func requestJSON(
         path: String, route: CampusEntryRoute, cookieHeader: String? = nil,
         query: [URLQueryItem] = [], fields: [(String, String)]? = nil,
+        refererPath: String = "newservice/fe/site/m_portalHome",
         using transport: URLSession? = nil, requireOK: Bool = true
     ) async throws -> [String: Any] {
-        let data = try await requestData(path: path, route: route, cookieHeader: cookieHeader, query: query, fields: fields, using: transport)
+        let data = try await requestData(
+            path: path, route: route, cookieHeader: cookieHeader, query: query,
+            fields: fields, refererPath: refererPath, using: transport
+        )
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let error = Self.string(object["e"]) else { throw CampusEntryError.invalidResponse }
         if error != "OK" {
             let code = error.uppercased()
-            if ["401", "403", "NOT_LOGIN", "NO_LOGIN", "UNAUTHORIZED", "LOGIN_REQUIRED"].contains(code) {
+            if Self.authErrorCodes.contains(code) {
                 throw CampusEntryError.authenticationRequired
             }
-            if requireOK { throw CampusEntryError.applicationUnavailable }
+            if requireOK {
+                let detail = Self.extractErrorDetail(from: object)
+                throw CampusEntryError.applicationUnavailable(detail: detail.isEmpty ? nil : detail)
+            }
         }
         return object
+    }
+
+    private static func extractErrorDetail(from object: [String: Any]) -> String {
+        let code = string(object["e"])?.uppercased() ?? ""
+        if code == "UN_VERIFIED" {
+            return "访客账号尚未完善实名信息，请先在官方入校平台完善资料"
+        }
+        if code == "FORM_VALIDATE_ERROR", let items = object["d"] as? [[String: Any]] {
+            let fieldLabels: [String: String] = [
+                "User_5": "姓名", "User_46": "证件类型", "User_7": "证件号",
+                "Radio_10": "性别", "User_12": "手机号", "Checkbox_15": "进入校区",
+                "Input_13": "车牌号", "Input_17": "入校事由", "CalendarRange_20": "入校离校时间"
+            ]
+            let typeLabels: [String: String] = [
+                "ABNORMAL_CLOCK_TIME": "打卡时间异常",
+                "SENSETIVE_KEYWORD": "含有敏感词汇",
+                "MOBILE_DOES_NOT_MATCH": "手机号与账号绑定手机号不一致",
+                "FORM_COMPONENT_REQUIRED": "必填项未填"
+            ]
+            let parts = items.compactMap { item -> String? in
+                let key = string(item["key"]) ?? ""
+                let label = fieldLabels[key] ?? key
+                let type = string(item["type"]) ?? ""
+                let rawMsg = string(item["message"] ?? item["msg"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let reason = rawMsg.isEmpty ? (typeLabels[type] ?? "") : rawMsg
+                if !label.isEmpty && !reason.isEmpty { return "\(label)：\(reason)" }
+                if !reason.isEmpty { return reason }
+                return label.isEmpty ? nil : label
+            }
+            if !parts.isEmpty {
+                return parts.joined(separator: "；")
+            }
+        }
+        let payload = object["d"] as? [String: Any] ?? [:]
+        for candidate in [payload["msg"], payload["message"], object["m"], object["message"], object["msg"]] {
+            if let text = string(candidate)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                return text
+            }
+        }
+        return code.isEmpty || code == "OK" ? "" : code
     }
 
     private static func parseBaseInfo(_ value: Any?) throws -> CampusEntryBaseInfo {

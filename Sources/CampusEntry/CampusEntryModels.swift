@@ -251,7 +251,9 @@ enum CampusEntryOutcome: Equatable {
         switch self {
         case .success: return "入校申请已提交，请在官方平台查看审核结果。"
         case .alreadySubmitted: return "该人员当日已有提交记录。"
-        case .failure: return "入校申请未完成，请打开应用检查登录和申请信息。"
+        case .failure(let detail):
+            let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "入校申请未完成，请打开应用检查登录和申请信息。" : trimmed
         case .resultUnknown: return "提交结果待确认，请先在官方平台核实记录。"
         }
     }
@@ -295,6 +297,10 @@ struct CampusEntryFormOption: Codable, Equatable {
         fields = ["_id": .string(_id), "name": .string(name), "value": .string(value)]
     }
 
+    init(_id: String, name: String, intValue: Int64) {
+        fields = ["_id": .string(_id), "name": .string(name), "value": .int(intValue)]
+    }
+
     init(json: [String: Any]) throws {
         let data = try JSONSerialization.data(withJSONObject: json)
         fields = try JSONDecoder().decode([String: CampusEntryJSONValue].self, from: data)
@@ -329,12 +335,13 @@ struct CampusEntryFormOption: Codable, Equatable {
     static let fallbackCampusOptions = [
         CampusEntryFormOption(_id: "q3WAcCAAKWABYEc8K9iWR", name: "良乡", value: "1"),
         CampusEntryFormOption(_id: "7F3tMGu8nVjAnMEH6S7rl", name: "和平街", value: "2"),
-        CampusEntryFormOption(_id: "S8dpsLrPNjNDkQkONZ2Mo", name: "望京", value: "3")
+        CampusEntryFormOption(_id: "S8dpsLrPNjNDkQkONZ2Mo", name: "望京", intValue: 3)
     ]
 }
 
 private indirect enum CampusEntryJSONValue: Codable, Equatable {
     case string(String)
+    case int(Int64)
     case number(Double)
     case bool(Bool)
     case object([String: CampusEntryJSONValue])
@@ -344,6 +351,7 @@ private indirect enum CampusEntryJSONValue: Codable, Equatable {
     var stringValue: String? {
         switch self {
         case .string(let value): return value
+        case .int(let value): return String(value)
         case .number(let value): return NSNumber(value: value).stringValue
         default: return nil
         }
@@ -354,6 +362,7 @@ private indirect enum CampusEntryJSONValue: Codable, Equatable {
         if container.decodeNil() { self = .null }
         else if let value = try? container.decode(Bool.self) { self = .bool(value) }
         else if let value = try? container.decode(String.self) { self = .string(value) }
+        else if let value = try? container.decode(Int64.self) { self = .int(value) }
         else if let value = try? container.decode(Double.self) { self = .number(value) }
         else if let value = try? container.decode([String: CampusEntryJSONValue].self) { self = .object(value) }
         else { self = .array(try container.decode([CampusEntryJSONValue].self)) }
@@ -363,6 +372,7 @@ private indirect enum CampusEntryJSONValue: Codable, Equatable {
         var container = encoder.singleValueContainer()
         switch self {
         case .string(let value): try container.encode(value)
+        case .int(let value): try container.encode(value)
         case .number(let value): try container.encode(value)
         case .bool(let value): try container.encode(value)
         case .object(let value): try container.encode(value)
@@ -386,11 +396,11 @@ enum VisitorQRPollResult: Equatable {
     case authenticated(CampusVisitorSession)
 }
 
-enum CampusEntryError: Error, LocalizedError {
+enum CampusEntryError: Error, LocalizedError, Equatable {
     case authenticationRequired
     case transport
     case invalidResponse
-    case applicationUnavailable
+    case applicationUnavailable(detail: String? = nil)
     case invalidProfile
     case invalidDateRange
     case submissionUnknown(sessionId: String?)
@@ -400,7 +410,12 @@ enum CampusEntryError: Error, LocalizedError {
         case .authenticationRequired: return "访客登录已失效，请重新扫码登录。"
         case .transport: return "入校平台连接失败，请检查网络。"
         case .invalidResponse: return "入校平台响应异常，请稍后重试。"
-        case .applicationUnavailable: return "入校平台暂未接受此申请，请在官方平台确认。"
+        case .applicationUnavailable(let detail):
+            let trimmed = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !trimmed.isEmpty {
+                return "入校平台未接受此申请：\(trimmed)"
+            }
+            return "入校平台暂未接受此申请，请在官方平台确认。"
         case .invalidProfile: return "申请信息不完整或选项已变更，请检查后重试。"
         case .invalidDateRange: return "入校时间范围无效。"
         case .submissionUnknown: return "提交结果待确认，请先在官方平台核实记录。"
