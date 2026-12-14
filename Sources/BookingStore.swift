@@ -607,13 +607,15 @@ final class BookingStore: ObservableObject {
                 && !pendingDispatchPlanIds.contains($0.id)
                 && (retryAfter[$0.id] ?? .distantPast) <= now
         }
-        for plan in duePlans {
-            pendingDispatchPlanIds.insert(plan.id)
-            let planId = plan.id
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                defer { self.pendingDispatchPlanIds.remove(planId) }
-                await self.executePlan(planId)
+        await withTaskGroup(of: Void.self) { group in
+            for plan in duePlans {
+                pendingDispatchPlanIds.insert(plan.id)
+                let planId = plan.id
+                group.addTask { @MainActor [weak self] in
+                    guard let self else { return }
+                    defer { self.pendingDispatchPlanIds.remove(planId) }
+                    await self.executePlan(planId)
+                }
             }
         }
     }
