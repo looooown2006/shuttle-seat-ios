@@ -75,6 +75,7 @@ struct QRCodeImageView: View {
 }
 
 private enum WeChatQuickJump {
+    @MainActor
     static func saveQRAndOpenScan(link: String, onFeedback: @escaping @MainActor (String) -> Void) {
         UIPasteboard.general.string = link
         guard let qrImage = QRCodeImageView.renderExportableImage(from: link) else {
