@@ -487,7 +487,7 @@ struct LibrarySeatMapView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                             .font(.caption2.weight(.bold))
-                        Text("大图")
+                        Text("全屏选座")
                             .font(.caption.weight(.semibold))
                     }
                     .foregroundStyle(AppTheme.accent)
@@ -739,7 +739,7 @@ private struct LibraryFloorplanCanvas: View {
 
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: AppTheme.cardRadius, style: .continuous)
+            RoundedRectangle(cornerRadius: isFullScreen ? 0 : AppTheme.cardRadius, style: .continuous)
                 .fill(Color(red: 0.08, green: 0.10, blue: 0.14))
 
             if seats.isEmpty && floorplanImage == nil && !isLoadingFloorplan {
@@ -776,6 +776,11 @@ private struct LibraryFloorplanCanvas: View {
                                 .contentShape(Rectangle())
                                 .onTapGesture(count: 2) {
                                     toggleDoubleTapZoom()
+                                }
+                                .onTapGesture(count: 1) {
+                                    if !isFullScreen, let onRequestFullScreen {
+                                        onRequestFullScreen()
+                                    }
                                 }
 
                             seatPinsLayer(
@@ -893,14 +898,14 @@ private struct LibraryFloorplanCanvas: View {
                         HStack(spacing: 5) {
                             Image(systemName: "arrow.up.left.and.arrow.down.right")
                                 .font(.caption2.weight(.bold))
-                            Text("全屏选座")
+                            Text("点击展开全屏选座")
                                 .font(.caption2.weight(.semibold))
                         }
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .background(Color.black.opacity(0.65), in: Capsule())
-                        .overlay(Capsule().stroke(Color.white.opacity(0.25), lineWidth: 0.8))
+                        .background(AppTheme.accent.opacity(0.90), in: Capsule())
+                        .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
                     }
                     .buttonStyle(.plain)
                 }
@@ -1618,11 +1623,47 @@ private struct LibraryFloorplanFullScreenView: View {
     let onToggleFavorite: (LibrarySeat) -> Void
     let onBookSeatNow: ((LibrarySeat) -> Void)?
 
-    @State private var zoomScale: CGFloat = 1.35
+    @State private var zoomScale: CGFloat = 1.0
     @State private var panOffset: CGSize = .zero
+    @State private var isRotatedLandscape: Bool
 
     private let minZoom: CGFloat = 1.0
-    private let maxZoom: CGFloat = 5.0
+    private let maxZoom: CGFloat = 6.0
+
+    init(
+        roomTitle: String,
+        seats: [LibrarySeat],
+        floorplanImage: UIImage?,
+        isLoadingFloorplan: Bool,
+        beginTime: String,
+        endTime: String,
+        selectedSeatIds: [Int],
+        favoriteSeatIds: Set<Int>,
+        inspectedSeatId: Binding<Int?>,
+        onSelectSeat: @escaping (LibrarySeat) -> Void,
+        onToggleFavorite: @escaping (LibrarySeat) -> Void,
+        onBookSeatNow: ((LibrarySeat) -> Void)?
+    ) {
+        self.roomTitle = roomTitle
+        self.seats = seats
+        self.floorplanImage = floorplanImage
+        self.isLoadingFloorplan = isLoadingFloorplan
+        self.beginTime = beginTime
+        self.endTime = endTime
+        self.selectedSeatIds = selectedSeatIds
+        self.favoriteSeatIds = favoriteSeatIds
+        self._inspectedSeatId = inspectedSeatId
+        self.onSelectSeat = onSelectSeat
+        self.onToggleFavorite = onToggleFavorite
+        self.onBookSeatNow = onBookSeatNow
+        let defaultLandscape: Bool = {
+            if let image = floorplanImage, image.size.height > 0 {
+                return (image.size.width / image.size.height) > 1.15
+            }
+            return true
+        }()
+        self._isRotatedLandscape = State(initialValue: defaultLandscape)
+    }
 
     private var selectedRankMap: [Int: Int] {
         var map: [Int: Int] = [:]
@@ -1662,26 +1703,36 @@ private struct LibraryFloorplanFullScreenView: View {
                 legendAndSelectionBar(rankMap: rankMap)
 
                 ZStack(alignment: .bottom) {
-                    LibraryFloorplanCanvas(
-                        seats: seats,
-                        floorplanImage: floorplanImage,
-                        isLoadingFloorplan: isLoadingFloorplan,
-                        availabilityByDevId: availabilityMap,
-                        selectedRankMap: rankMap,
-                        favoriteSeatIds: favoriteSeatIds,
-                        inspectedSeatId: inspectedSeatId,
-                        zoomScale: $zoomScale,
-                        panOffset: $panOffset,
-                        minZoom: minZoom,
-                        maxZoom: maxZoom,
-                        onTapSeat: { seat in
-                            withAnimation(.easeOut(duration: 0.18)) {
-                                inspectedSeatId = seat.devId
-                            }
-                        },
-                        onSwitchToList: { dismiss() },
-                        isFullScreen: true
-                    )
+                    GeometryReader { fullGeo in
+                        let rotated = isRotatedLandscape
+                        LibraryFloorplanCanvas(
+                            seats: seats,
+                            floorplanImage: floorplanImage,
+                            isLoadingFloorplan: isLoadingFloorplan,
+                            availabilityByDevId: availabilityMap,
+                            selectedRankMap: rankMap,
+                            favoriteSeatIds: favoriteSeatIds,
+                            inspectedSeatId: inspectedSeatId,
+                            zoomScale: $zoomScale,
+                            panOffset: $panOffset,
+                            minZoom: minZoom,
+                            maxZoom: maxZoom,
+                            onTapSeat: { seat in
+                                withAnimation(.easeOut(duration: 0.18)) {
+                                    inspectedSeatId = seat.devId
+                                }
+                            },
+                            onSwitchToList: { dismiss() },
+                            isFullScreen: true
+                        )
+                        .frame(
+                            width: rotated ? fullGeo.size.height : fullGeo.size.width,
+                            height: rotated ? fullGeo.size.width : fullGeo.size.height
+                        )
+                        .rotationEffect(rotated ? .degrees(90) : .zero)
+                        .position(x: fullGeo.size.width / 2, y: fullGeo.size.height / 2)
+                    }
+                    .ignoresSafeArea(edges: .bottom)
 
                     if let seat = inspectedSeat {
                         let state = availabilityMap[seat.devId] ?? seat.availability(from: beginTime, to: endTime)
@@ -1772,6 +1823,21 @@ private struct LibraryFloorplanFullScreenView: View {
             .padding(.horizontal, 4)
             .padding(.vertical, 2)
             .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
+
+            Button {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    isRotatedLandscape.toggle()
+                    zoomScale = minZoom
+                    panOffset = .zero
+                }
+            } label: {
+                Image(systemName: isRotatedLandscape ? "rectangle.portrait.rotate" : "rectangle.landscape.rotate")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 30, height: 30)
+                    .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
+            }
+            .buttonStyle(.plain)
 
             Button("完成") {
                 dismiss()

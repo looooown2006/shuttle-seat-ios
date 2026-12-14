@@ -1273,13 +1273,6 @@ private struct LibraryTimeSelectorCard: View {
     let segments: [LibraryTimeSegment]
     let showSegmentControls: Bool
 
-    private let quickDurations: [(label: String, minutes: Int)] = [
-        ("2小时", 120),
-        ("4小时", 240),
-        ("6小时", 360),
-        ("8小时", 480)
-    ]
-
     private var startOptions: [Int] {
         LibraryViewTimeHelper.startOptions(
             openStartMinutes: openStartMinutes,
@@ -1312,6 +1305,27 @@ private struct LibraryTimeSelectorCard: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
+                Button {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        startMinutes = openStartMinutes
+                        endMinutes = openEndMinutes
+                    }
+                } label: {
+                    Text("全天")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(isFullDaySelected ? AppTheme.accent : Color.secondary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3)
+                        .background(
+                            isFullDaySelected ? AppTheme.accent.opacity(0.18) : Color.secondary.opacity(0.10),
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule()
+                                .stroke(isFullDaySelected ? AppTheme.accent.opacity(0.6) : Color.clear, lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
                 StatusBadge(
                     text: LibraryViewTimeHelper.formatDuration(duration),
                     tone: .accent
@@ -1346,61 +1360,6 @@ private struct LibraryTimeSelectorCard: View {
                     }
                 } label: {
                     timePickerChip(title: "结束", value: LibraryViewTimeHelper.formatHHmm(endMinutes))
-                }
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(quickDurations, id: \.minutes) { item in
-                        let targetEnd = LibraryViewTimeHelper.clampedEnd(
-                            forStart: startMinutes,
-                            desiredEnd: startMinutes + item.minutes,
-                            openEndMinutes: openEndMinutes
-                        )
-                        let active = !isFullDaySelected && endMinutes == targetEnd && (endMinutes - startMinutes) == item.minutes
-                        Button {
-                            withAnimation(.easeOut(duration: 0.14)) {
-                                endMinutes = targetEnd
-                            }
-                        } label: {
-                            Text(item.label)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(active ? AppTheme.accent : Color.secondary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(
-                                    active ? AppTheme.accent.opacity(0.18) : Color.secondary.opacity(0.10),
-                                    in: Capsule()
-                                )
-                                .overlay(
-                                    Capsule()
-                                        .stroke(active ? AppTheme.accent.opacity(0.6) : Color.clear, lineWidth: 1)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Button {
-                        withAnimation(.easeOut(duration: 0.14)) {
-                            startMinutes = openStartMinutes
-                            endMinutes = openEndMinutes
-                        }
-                    } label: {
-                        Text("全天")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(isFullDaySelected ? AppTheme.accent : Color.secondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(
-                                isFullDaySelected ? AppTheme.accent.opacity(0.18) : Color.secondary.opacity(0.10),
-                                in: Capsule()
-                            )
-                            .overlay(
-                                Capsule()
-                                    .stroke(isFullDaySelected ? AppTheme.accent.opacity(0.6) : Color.clear, lineWidth: 1)
-                            )
-                    }
-                    .buttonStyle(.plain)
                 }
             }
 
