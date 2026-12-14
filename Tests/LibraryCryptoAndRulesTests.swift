@@ -281,6 +281,46 @@ final class LibraryCryptoAndRulesTests: XCTestCase {
         XCTAssertEqual(fallbacks.map { $0.devId }, [101, 104, 105, 106])
     }
 
+    // MARK: - 4. LibraryTimeSlotSplitter Multi-Hour & All-Day Segmentation
+
+    func testTimeSlotSplitterAllDayFourHourChunks() {
+        let segments = LibraryTimeSlotSplitter.split(
+            startMinutes: 8 * 60,
+            endMinutes: 22 * 60,
+            maxSegmentMinutes: 240,
+            minSegmentMinutes: 30
+        )
+        XCTAssertEqual(
+            segments.map(\.label),
+            ["08:00-12:00", "12:00-16:00", "16:00-20:00", "20:00-22:00"]
+        )
+        XCTAssertEqual(segments.first?.startTime, "08:00:00")
+        XCTAssertEqual(segments.last?.endTime, "22:00:00")
+    }
+
+    func testTimeSlotSplitterRebalancesShortTailAndSupportsNoSplit() {
+        // 4h15m split by 4h (min 30m) should rebalance to 3h45m + 30m instead of a 15m tail.
+        let rebalanced = LibraryTimeSlotSplitter.split(
+            startMinutes: 8 * 60,
+            endMinutes: 12 * 60 + 15,
+            maxSegmentMinutes: 240,
+            minSegmentMinutes: 30
+        )
+        XCTAssertEqual(rebalanced.map(\.label), ["08:00-11:45", "11:45-12:15"])
+
+        // No split (nil limit) keeps full-day single segment.
+        let single = LibraryTimeSlotSplitter.split(
+            startMinutes: 8 * 60,
+            endMinutes: 22 * 60,
+            maxSegmentMinutes: nil
+        )
+        XCTAssertEqual(single.map(\.label), ["08:00-22:00"])
+
+        XCTAssertEqual(LibraryTimeSlotSplitter.parseMinutes("08:30"), 510)
+        XCTAssertEqual(LibraryTimeSlotSplitter.parseMinutes("2026-12-14 22:00:00"), 1320)
+        XCTAssertNil(LibraryTimeSlotSplitter.parseMinutes("invalid"))
+    }
+
     // MARK: - Helpers
 
     private func makeBeijingDate(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int) -> Date {

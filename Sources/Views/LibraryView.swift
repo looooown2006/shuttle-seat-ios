@@ -15,7 +15,6 @@ private enum LibraryViewTimeHelper {
     static let maxStartMinutes = 21 * 60 + 30
     static let maxEndMinutes = 22 * 60
     static let minDurationMinutes = 30
-    static let maxDurationMinutes = 240
     static let stepMinutes = 5
 
     static func defaultWindow(for date: String, now: Date = Date()) -> (start: Int, end: Int) {
@@ -34,20 +33,34 @@ private enum LibraryViewTimeHelper {
         return (9 * 60, 12 * 60)
     }
 
-    static func clampedEnd(forStart start: Int, desiredEnd: Int) -> Int {
-        let minEnd = min(maxEndMinutes, start + minDurationMinutes)
-        let maxEnd = min(maxEndMinutes, start + maxDurationMinutes)
+    static func clampedEnd(
+        forStart start: Int,
+        desiredEnd: Int,
+        openEndMinutes: Int = maxEndMinutes,
+        maxDurationMinutes: Int? = nil
+    ) -> Int {
+        let upperBound = min(maxEndMinutes, max(start + minDurationMinutes, openEndMinutes))
+        let minEnd = min(upperBound, start + minDurationMinutes)
+        let maxEnd = maxDurationMinutes.map { min(upperBound, start + max(minDurationMinutes, $0)) } ?? upperBound
         return min(maxEnd, max(minEnd, desiredEnd))
     }
 
-    static func startOptions() -> [Int] {
-        Array(stride(from: minStartMinutes, through: maxStartMinutes, by: stepMinutes))
+    static func startOptions(openStartMinutes: Int = minStartMinutes, openEndMinutes: Int = maxEndMinutes) -> [Int] {
+        let low = max(minStartMinutes, openStartMinutes)
+        let high = min(maxStartMinutes, max(low, openEndMinutes - minDurationMinutes))
+        guard low <= high else { return [low] }
+        return Array(stride(from: low, through: high, by: stepMinutes))
     }
 
-    static func endOptions(forStart start: Int) -> [Int] {
-        let minEnd = min(maxEndMinutes, start + minDurationMinutes)
-        let maxEnd = min(maxEndMinutes, start + maxDurationMinutes)
-        guard minEnd <= maxEnd else { return [maxEndMinutes] }
+    static func endOptions(
+        forStart start: Int,
+        openEndMinutes: Int = maxEndMinutes,
+        maxDurationMinutes: Int? = nil
+    ) -> [Int] {
+        let upperBound = min(maxEndMinutes, max(start + minDurationMinutes, openEndMinutes))
+        let minEnd = min(upperBound, start + minDurationMinutes)
+        let maxEnd = maxDurationMinutes.map { min(upperBound, start + max(minDurationMinutes, $0)) } ?? upperBound
+        guard minEnd <= maxEnd else { return [upperBound] }
         return Array(stride(from: minEnd, through: maxEnd, by: stepMinutes))
     }
 
@@ -124,6 +137,8 @@ struct LibraryView: View {
 
     @State private var selectedSeatIds: [Int] = []
     @State private var allowSameRoomFallback: Bool = true
+    @State private var autoSplitLongBooking: Bool = true
+    @State private var splitChunkMinutes: Int = 240
 
     @State private var selectedStudyKindId: Int?
     @State private var selectedCompanionAccNos: Set<Int> = []
@@ -168,6 +183,54 @@ struct LibraryView: View {
 
     private var endDateTimeString: String {
         "\(selectedDate) \(endTimeString)"
+    }
+
+    private var referenceSeat: LibrarySeat? {
+        if let firstId = selectedSeatIds.first,
+           let match = libraryStore.seats.first(where: { $0.devId == firstId }) {
+            return match
+        }
+        return libraryStore.seats.first
+    }
+
+    private var roomOpenStartMinutes: Int {
+        if let raw = referenceSeat?.openStart,
+           let parsed = LibraryTimeSlotSplitter.parseMinutes(raw) {
+            return max(LibraryViewTimeHelper.minStartMinutes, parsed)
+        }
+        return LibraryViewTimeHelper.minStartMinutes
+    }
+
+    private var roomOpenEndMinutes: Int {
+        if let raw = referenceSeat?.openEnd,
+           let parsed = LibraryTimeSlotSplitter.parseMinutes(raw) {
+            return min(LibraryViewTimeHelper.maxEndMinutes, max(roomOpenStartMinutes + LibraryViewTimeHelper.minDurationMinutes, parsed))
+        }
+        return LibraryViewTimeHelper.maxEndMinutes
+    }
+
+    private var serverRuleMaxMinutes: Int? {
+        guard let maxTime = referenceSeat?.resvRule?.maxResvTime, maxTime >= LibraryViewTimeHelper.minDurationMinutes else {
+            return nil
+        }
+        return maxTime
+    }
+
+    private var effectiveSplitLimitMinutes: Int? {
+        guard autoSplitLongBooking else { return nil }
+        if let ruleMax = serverRuleMaxMinutes, ruleMax > 0 {
+            return min(ruleMax, splitChunkMinutes)
+        }
+        return splitChunkMinutes
+    }
+
+    private var activeSeatSegments: [LibraryTimeSegment] {
+        LibraryTimeSlotSplitter.split(
+            startMinutes: startMinutes,
+            endMinutes: endMinutes,
+            maxSegmentMinutes: effectiveSplitLimitMinutes,
+            minSegmentMinutes: referenceSeat?.resvRule?.minResvTime ?? LibraryViewTimeHelper.minDurationMinutes
+        )
     }
 
     private var currentFloor: LibraryFloor? {
@@ -507,7 +570,14 @@ struct LibraryView: View {
 
             LibraryTimeSelectorCard(
                 startMinutes: $startMinutes,
-                endMinutes: $endMinutes
+                endMinutes: $endMinutes,
+                openStartMinutes: roomOpenStartMinutes,
+                openEndMinutes: roomOpenEndMinutes,
+                serverRuleMaxMinutes: serverRuleMaxMinutes,
+                autoSplitLongBooking: $autoSplitLongBooking,
+                splitChunkMinutes: $splitChunkMinutes,
+                segments: activeSeatSegments,
+                showSegmentControls: true
             )
 
             LibraryFloorZoneCard(
@@ -568,6 +638,7 @@ struct LibraryView: View {
                 hasUnopenedFutureDate: nextUnopenedDate != nil,
                 isSubmitting: libraryStore.isSubmitting,
                 hasRoomSelected: currentRoom != nil,
+                segmentCount: activeSeatSegments.count,
                 onRemoveSeat: { devId in
                     selectedSeatIds.removeAll { $0 == devId }
                 },
@@ -614,7 +685,14 @@ struct LibraryView: View {
 
             LibraryTimeSelectorCard(
                 startMinutes: $startMinutes,
-                endMinutes: $endMinutes
+                endMinutes: $endMinutes,
+                openStartMinutes: LibraryViewTimeHelper.minStartMinutes,
+                openEndMinutes: LibraryViewTimeHelper.maxEndMinutes,
+                serverRuleMaxMinutes: nil,
+                autoSplitLongBooking: .constant(false),
+                splitChunkMinutes: .constant(240),
+                segments: [],
+                showSegmentControls: false
             )
 
             LibraryCompanionManagerCard(
@@ -922,17 +1000,33 @@ struct LibraryView: View {
             xPercent: seat.xPercent,
             yPercent: seat.yPercent
         )
-        let record = await libraryStore.bookSeatNow(
-            roomId: seat.roomId,
-            roomName: seat.roomName,
-            labName: seat.labName,
-            date: selectedDate,
-            startTime: startTimeString,
-            endTime: endTimeString,
-            candidateSeats: [candidate],
-            allowSameRoomFallback: false
-        )
-        if record.success {
+        let segments = activeSeatSegments
+        let anySuccess: Bool
+        if segments.count > 1 {
+            let records = await libraryStore.bookSeatSegmentsNow(
+                roomId: seat.roomId,
+                roomName: seat.roomName,
+                labName: seat.labName,
+                date: selectedDate,
+                segments: segments,
+                candidateSeats: [candidate],
+                allowSameRoomFallback: false
+            )
+            anySuccess = records.contains(where: \.success)
+        } else {
+            let record = await libraryStore.bookSeatNow(
+                roomId: seat.roomId,
+                roomName: seat.roomName,
+                labName: seat.labName,
+                date: selectedDate,
+                startTime: startTimeString,
+                endTime: endTimeString,
+                candidateSeats: [candidate],
+                allowSameRoomFallback: false
+            )
+            anySuccess = record.success
+        }
+        if anySuccess {
             await libraryStore.loadSeats(roomId: seat.roomId, date: selectedDate)
             await libraryStore.refreshMyReservations()
         }
@@ -948,17 +1042,33 @@ struct LibraryView: View {
             libraryStore.setNotice("请至少选择一个座位或开启同区自动退阶", error: true)
             return
         }
-        let record = await libraryStore.bookSeatNow(
-            roomId: room.id,
-            roomName: room.name,
-            labName: floor.name,
-            date: selectedDate,
-            startTime: startTimeString,
-            endTime: endTimeString,
-            candidateSeats: candidates,
-            allowSameRoomFallback: allowSameRoomFallback
-        )
-        if record.success {
+        let segments = activeSeatSegments
+        let anySuccess: Bool
+        if segments.count > 1 {
+            let records = await libraryStore.bookSeatSegmentsNow(
+                roomId: room.id,
+                roomName: room.name,
+                labName: floor.name,
+                date: selectedDate,
+                segments: segments,
+                candidateSeats: candidates,
+                allowSameRoomFallback: allowSameRoomFallback
+            )
+            anySuccess = records.contains(where: \.success)
+        } else {
+            let record = await libraryStore.bookSeatNow(
+                roomId: room.id,
+                roomName: room.name,
+                labName: floor.name,
+                date: selectedDate,
+                startTime: startTimeString,
+                endTime: endTimeString,
+                candidateSeats: candidates,
+                allowSameRoomFallback: allowSameRoomFallback
+            )
+            anySuccess = record.success
+        }
+        if anySuccess {
             await libraryStore.loadSeats(roomId: room.id, date: selectedDate)
             await libraryStore.refreshMyReservations()
         }
@@ -975,17 +1085,31 @@ struct LibraryView: View {
             return
         }
         do {
-            _ = try libraryStore.scheduleSeatPlan(
-                roomId: room.id,
-                roomName: room.name,
-                labName: floor.name,
-                targetDate: selectedDate,
-                startTime: startTimeString,
-                endTime: endTimeString,
-                candidateSeats: candidates,
-                allowSameRoomFallback: allowSameRoomFallback
-            )
-            libraryStore.setNotice("已保存 00:00 抢座计划，保持应用运行将准点提交")
+            let segments = activeSeatSegments
+            if segments.count > 1 {
+                let created = try libraryStore.scheduleSeatPlans(
+                    roomId: room.id,
+                    roomName: room.name,
+                    labName: floor.name,
+                    targetDate: selectedDate,
+                    segments: segments,
+                    candidateSeats: candidates,
+                    allowSameRoomFallback: allowSameRoomFallback
+                )
+                libraryStore.setNotice("已保存 \(created.count) 段 00:00 并行抢座计划")
+            } else {
+                _ = try libraryStore.scheduleSeatPlan(
+                    roomId: room.id,
+                    roomName: room.name,
+                    labName: floor.name,
+                    targetDate: selectedDate,
+                    startTime: startTimeString,
+                    endTime: endTimeString,
+                    candidateSeats: candidates,
+                    allowSameRoomFallback: allowSameRoomFallback
+                )
+                libraryStore.setNotice("已保存 00:00 抢座计划，保持应用运行将准点提交")
+            }
         } catch {
             libraryStore.setNotice(error.localizedDescription, error: true)
         }
@@ -1141,19 +1265,37 @@ private struct LibraryDateSelectorCard: View {
 private struct LibraryTimeSelectorCard: View {
     @Binding var startMinutes: Int
     @Binding var endMinutes: Int
+    let openStartMinutes: Int
+    let openEndMinutes: Int
+    let serverRuleMaxMinutes: Int?
+    @Binding var autoSplitLongBooking: Bool
+    @Binding var splitChunkMinutes: Int
+    let segments: [LibraryTimeSegment]
+    let showSegmentControls: Bool
 
     private let quickDurations: [(label: String, minutes: Int)] = [
         ("2小时", 120),
-        ("3小时", 180),
-        ("4小时", 240)
+        ("4小时", 240),
+        ("6小时", 360),
+        ("8小时", 480)
     ]
 
     private var startOptions: [Int] {
-        LibraryViewTimeHelper.startOptions()
+        LibraryViewTimeHelper.startOptions(
+            openStartMinutes: openStartMinutes,
+            openEndMinutes: openEndMinutes
+        )
     }
 
     private var endOptions: [Int] {
-        LibraryViewTimeHelper.endOptions(forStart: startMinutes)
+        LibraryViewTimeHelper.endOptions(
+            forStart: startMinutes,
+            openEndMinutes: openEndMinutes
+        )
+    }
+
+    private var isFullDaySelected: Bool {
+        startMinutes == openStartMinutes && endMinutes == openEndMinutes
     }
 
     var body: some View {
@@ -1164,6 +1306,11 @@ private struct LibraryTimeSelectorCard: View {
                 Text("预约时段")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
+                if let ruleMax = serverRuleMaxMinutes {
+                    Text("单次上限 \(LibraryViewTimeHelper.formatDuration(ruleMax))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer(minLength: 0)
                 StatusBadge(
                     text: LibraryViewTimeHelper.formatDuration(duration),
@@ -1178,7 +1325,8 @@ private struct LibraryTimeSelectorCard: View {
                             startMinutes = value
                             endMinutes = LibraryViewTimeHelper.clampedEnd(
                                 forStart: value,
-                                desiredEnd: endMinutes
+                                desiredEnd: endMinutes,
+                                openEndMinutes: openEndMinutes
                             )
                         }
                     }
@@ -1201,35 +1349,111 @@ private struct LibraryTimeSelectorCard: View {
                 }
             }
 
-            HStack(spacing: 6) {
-                ForEach(quickDurations, id: \.minutes) { item in
-                    let targetEnd = LibraryViewTimeHelper.clampedEnd(
-                        forStart: startMinutes,
-                        desiredEnd: startMinutes + item.minutes
-                    )
-                    let active = endMinutes == targetEnd && (endMinutes - startMinutes) == item.minutes
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(quickDurations, id: \.minutes) { item in
+                        let targetEnd = LibraryViewTimeHelper.clampedEnd(
+                            forStart: startMinutes,
+                            desiredEnd: startMinutes + item.minutes,
+                            openEndMinutes: openEndMinutes
+                        )
+                        let active = !isFullDaySelected && endMinutes == targetEnd && (endMinutes - startMinutes) == item.minutes
+                        Button {
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                endMinutes = targetEnd
+                            }
+                        } label: {
+                            Text(item.label)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(active ? AppTheme.accent : Color.secondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    active ? AppTheme.accent.opacity(0.18) : Color.secondary.opacity(0.10),
+                                    in: Capsule()
+                                )
+                                .overlay(
+                                    Capsule()
+                                        .stroke(active ? AppTheme.accent.opacity(0.6) : Color.clear, lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
                     Button {
                         withAnimation(.easeOut(duration: 0.14)) {
-                            endMinutes = targetEnd
+                            startMinutes = openStartMinutes
+                            endMinutes = openEndMinutes
                         }
                     } label: {
-                        Text(item.label)
+                        Text("全天")
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(active ? AppTheme.accent : Color.secondary)
+                            .foregroundStyle(isFullDaySelected ? AppTheme.accent : Color.secondary)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
                             .background(
-                                active ? AppTheme.accent.opacity(0.18) : Color.secondary.opacity(0.10),
+                                isFullDaySelected ? AppTheme.accent.opacity(0.18) : Color.secondary.opacity(0.10),
                                 in: Capsule()
                             )
                             .overlay(
                                 Capsule()
-                                    .stroke(active ? AppTheme.accent.opacity(0.6) : Color.clear, lineWidth: 1)
+                                    .stroke(isFullDaySelected ? AppTheme.accent.opacity(0.6) : Color.clear, lineWidth: 1)
                             )
                     }
                     .buttonStyle(.plain)
                 }
-                Spacer(minLength: 0)
+            }
+
+            if showSegmentControls && duration > (serverRuleMaxMinutes ?? 240) {
+                Divider()
+                HStack(spacing: 8) {
+                    Toggle(isOn: $autoSplitLongBooking) {
+                        Text("超长自动分段连约")
+                            .font(.caption.weight(.medium))
+                    }
+                    .tint(AppTheme.accent)
+                }
+
+                if autoSplitLongBooking {
+                    HStack(spacing: 6) {
+                        Text("每段上限")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        ForEach([180, 240, 360], id: \.self) { chunk in
+                            let selected = splitChunkMinutes == chunk
+                            Button {
+                                splitChunkMinutes = chunk
+                            } label: {
+                                Text("\(chunk / 60)小时")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(selected ? AppTheme.accent : Color.secondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        selected ? AppTheme.accent.opacity(0.16) : Color.secondary.opacity(0.08),
+                                        in: Capsule()
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Spacer(minLength: 0)
+                    }
+
+                    if segments.count > 1 {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(segments) { seg in
+                                    Text(seg.label)
+                                        .font(.caption2.monospacedDigit().weight(.medium))
+                                        .foregroundStyle(AppTheme.accent)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(AppTheme.accent.opacity(0.12), in: Capsule())
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         .padding(12)
@@ -1385,6 +1609,7 @@ private struct LibrarySeatSubmitCard: View {
     let hasUnopenedFutureDate: Bool
     let isSubmitting: Bool
     let hasRoomSelected: Bool
+    let segmentCount: Int
     let onRemoveSeat: (Int) -> Void
     let onClearSelection: () -> Void
     let onPrimaryAction: () -> Void
@@ -1467,7 +1692,9 @@ private struct LibrarySeatSubmitCard: View {
             HStack(spacing: 8) {
                 Button(action: onPrimaryAction) {
                     PrimaryActionButtonLabel(
-                        title: isTargetDateOpen ? "立即预约座位" : "保存 00:00 抢座计划",
+                        title: isTargetDateOpen
+                            ? (segmentCount > 1 ? "立即连约 \(segmentCount) 段" : "立即预约座位")
+                            : (segmentCount > 1 ? "保存 \(segmentCount) 段 00:00 计划" : "保存 00:00 抢座计划"),
                         icon: isTargetDateOpen ? "checkmark.circle.fill" : "alarm.fill",
                         isLoading: isSubmitting
                     )

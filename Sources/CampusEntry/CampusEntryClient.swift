@@ -504,20 +504,12 @@ final class CampusEntryClient {
             }
 
             if let responseURL = response.url, responseURL.host?.lowercased() == cookieHost {
-                var headers: [String: String] = [:]
-                for (key, value) in response.allHeaderFields {
-                    if let keyString = key as? String, let valueString = value as? String {
-                        headers[keyString] = valueString
-                    }
-                }
-                let setCookies = HTTPCookie.cookies(withResponseHeaderFields: headers, for: responseURL)
-                    .filter { cookie in
-                        let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-                        return domain == cookieHost
-                    }
-                if !setCookies.isEmpty {
-                    let appended = setCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-                    currentCookie = WebVPNClient.normalizeCookieHeader("\(currentCookie); \(appended)")
+                let setCookieHeaders = WebVPNClient.extractSetCookieHeaders(from: response)
+                if !setCookieHeaders.isEmpty {
+                    currentCookie = WebVPNClient.mergeCookies(
+                        existing: currentCookie,
+                        setCookieHeaders: setCookieHeaders
+                    )
                 }
             }
 

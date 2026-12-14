@@ -179,6 +179,7 @@ struct WebVPNLoginSheet: View {
     @State private var isSavingWebSession = false
     @State private var pendingAutoCookieHeader: String?
     @State private var saveWebTask: Task<Void, Never>?
+    @State private var saveWebTaskToken = 0
 
     var body: some View {
         NavigationStack {
@@ -465,14 +466,18 @@ struct WebVPNLoginSheet: View {
         let client = webVPNStore.client
 
         saveWebTask?.cancel()
+        saveWebTaskToken += 1
+        let taskToken = saveWebTaskToken
         saveWebTask = Task { @MainActor in
             var didDismiss = false
             defer {
-                isSavingWebSession = false
-                if !didDismiss, !Task.isCancelled, let queued = pendingAutoCookieHeader {
-                    pendingAutoCookieHeader = nil
-                    if queued != normalized {
-                        handleWebVPNCookies(queued, isManual: false)
+                if self.saveWebTaskToken == taskToken {
+                    isSavingWebSession = false
+                    if !didDismiss, !Task.isCancelled, let queued = pendingAutoCookieHeader {
+                        pendingAutoCookieHeader = nil
+                        if queued != normalized {
+                            handleWebVPNCookies(queued, isManual: false)
+                        }
                     }
                 }
             }
@@ -495,28 +500,21 @@ struct WebVPNLoginSheet: View {
                 }
             } catch {
                 if Task.isCancelled { return }
-                if isManual {
-                    let probe = await client.probeSession(WebVPNSession(cookieHeader: normalized))
-                    if Task.isCancelled { return }
-                    switch probe {
-                    case .valid(let validSession):
-                        webVPNStore.saveWebVPNSession(validSession)
-                        didDismiss = true
-                        dismiss()
-                    case .expired:
-                        webError = "登录会话无效或已过期，请重新登录"
-                    case .networkError(let message):
-                        webError = message
-                    }
-                } else {
-                    let session = WebVPNSession(
-                        cookieHeader: normalized,
-                        savedAt: Date(),
-                        lastRefreshedAt: Date()
-                    )
-                    webVPNStore.saveWebVPNSession(session)
+                let probe = await client.probeSession(WebVPNSession(cookieHeader: normalized))
+                if Task.isCancelled { return }
+                switch probe {
+                case .valid(let validSession):
+                    webVPNStore.saveWebVPNSession(validSession)
                     didDismiss = true
                     dismiss()
+                case .expired:
+                    if isManual {
+                        webError = "登录会话无效或已过期，请重新登录"
+                    }
+                case .networkError(let message):
+                    if isManual {
+                        webError = message
+                    }
                 }
             }
         }
@@ -582,6 +580,7 @@ struct VisitorLoginSheet: View {
     @State private var isSavingWebSession = false
     @State private var pendingAutoCookieHeader: String?
     @State private var saveWebTask: Task<Void, Never>?
+    @State private var saveWebTaskToken = 0
 
     init(client: CampusEntryClient = CampusEntryClient()) {
         self.client = client
@@ -982,14 +981,18 @@ struct VisitorLoginSheet: View {
         let entryClient = client
 
         saveWebTask?.cancel()
+        saveWebTaskToken += 1
+        let taskToken = saveWebTaskToken
         saveWebTask = Task { @MainActor in
             var didDismiss = false
             defer {
-                isSavingWebSession = false
-                if !didDismiss, !Task.isCancelled, let queued = pendingAutoCookieHeader {
-                    pendingAutoCookieHeader = nil
-                    if queued != normalized {
-                        handleVisitorCookies(queued, isManual: false)
+                if self.saveWebTaskToken == taskToken {
+                    isSavingWebSession = false
+                    if !didDismiss, !Task.isCancelled, let queued = pendingAutoCookieHeader {
+                        pendingAutoCookieHeader = nil
+                        if queued != normalized {
+                            handleVisitorCookies(queued, isManual: false)
+                        }
                     }
                 }
             }
@@ -1397,6 +1400,7 @@ private struct IsolatedPortalWebView: UIViewRepresentable {
         private var timer: Timer?
         private var progressObservation: NSKeyValueObservation?
         private var lastAutoCookieHeader: String?
+        private var lastAutoCaptureURL: String?
         private var isDismantled = false
 
         init(
@@ -1425,6 +1429,7 @@ private struct IsolatedPortalWebView: UIViewRepresentable {
 
         func resetAutoCapture() {
             lastAutoCookieHeader = nil
+            lastAutoCaptureURL = nil
         }
 
         func loadInitialPage(in webView: WKWebView) {
@@ -1625,6 +1630,7 @@ private struct IsolatedPortalWebView: UIViewRepresentable {
         }
 
         func extractCookies(from webView: WKWebView, isManual: Bool) {
+            let currentURL = webView.url?.absoluteString ?? ""
             webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
                 guard let self, !self.isDismantled else { return }
                 let header = WebLoginHostGuard.buildCookieHeader(from: cookies, matchingDomain: self.cookieDomain)
@@ -1635,8 +1641,10 @@ private struct IsolatedPortalWebView: UIViewRepresentable {
                     }
                     return
                 }
-                guard !header.isEmpty, header != self.lastAutoCookieHeader else { return }
+                guard !header.isEmpty,
+                      header != self.lastAutoCookieHeader || currentURL != self.lastAutoCaptureURL else { return }
                 self.lastAutoCookieHeader = header
+                self.lastAutoCaptureURL = currentURL
                 DispatchQueue.main.async {
                     guard !self.isDismantled else { return }
                     self.onCookiesExtracted(header, false)
@@ -1662,6 +1670,7 @@ struct LibraryLoginSheet: View {
     @State private var didComplete = false
     @State private var pendingAutoCookieHeader: String?
     @State private var verifyTask: Task<Void, Never>?
+    @State private var verifyTaskToken = 0
 
     private var libraryEntryURL: URL {
         WebVPNURLRewriter.targetBaseURL(for: .library, viaWebVPN: true)
@@ -1769,13 +1778,17 @@ struct LibraryLoginSheet: View {
         isVerifying = true
         loadError = nil
         verifyTask?.cancel()
+        verifyTaskToken += 1
+        let taskToken = verifyTaskToken
         verifyTask = Task { @MainActor in
             defer {
-                isVerifying = false
-                if !didComplete, !Task.isCancelled, let queued = pendingAutoCookieHeader {
-                    pendingAutoCookieHeader = nil
-                    if queued != merged {
-                        verifyAndComplete(cookieHeader: queued, isManual: false)
+                if self.verifyTaskToken == taskToken {
+                    isVerifying = false
+                    if !didComplete, !Task.isCancelled, let queued = pendingAutoCookieHeader {
+                        pendingAutoCookieHeader = nil
+                        if queued != merged {
+                            verifyAndComplete(cookieHeader: queued, isManual: false)
+                        }
                     }
                 }
             }

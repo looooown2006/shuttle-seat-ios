@@ -109,12 +109,17 @@ final class BackgroundKeepAlive {
         retryTask?.cancel()
         let expectedGeneration = generation
         retryTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
-            guard let self, !Task.isCancelled,
-                  self.isDesiredRunning,
-                  self.generation == expectedGeneration,
-                  self.player?.isPlaying != true else { return }
-            _ = self.activateAndPlay(recreatePlayer: true)
+            let backoffSeconds: [UInt64] = [1, 2, 4, 8, 15]
+            for delay in backoffSeconds {
+                try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+                guard let self, !Task.isCancelled,
+                      self.isDesiredRunning,
+                      self.generation == expectedGeneration,
+                      self.player?.isPlaying != true else { return }
+                if self.activateAndPlay(recreatePlayer: true) {
+                    return
+                }
+            }
         }
     }
 

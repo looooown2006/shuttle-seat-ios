@@ -117,10 +117,14 @@ final class CampusEntryStore: ObservableObject {
                 try await self.client.fetchBaseInfo(route: route, cookieHeader: cookie)
             }
             var profile = defaultProfile ?? CampusEntryProfile()
-            profile.name = info.name
-            profile.idCard = info.idCard
-            profile.mobile = info.mobile
-            profile.idCardType = info.idCardType
+            let trimmedName = info.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedIdCard = info.idCard.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedMobile = info.mobile.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedIdCardType = info.idCardType.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedName.isEmpty { profile.name = trimmedName }
+            if !trimmedIdCard.isEmpty { profile.idCard = trimmedIdCard }
+            if !trimmedMobile.isEmpty { profile.mobile = trimmedMobile }
+            if !trimmedIdCardType.isEmpty { profile.idCardType = trimmedIdCardType }
             profile.isDefault = true
             upsertProfile(profile)
         } catch {
@@ -308,7 +312,7 @@ final class CampusEntryStore: ObservableObject {
         let webVPN = authProvider.webVPNSession
         var attempts: [(route: CampusEntryRoute, cookie: String)] = []
         if let webVPN = webVPN {
-            let combined = visitor.map { "\(webVPN.cookieHeader); \($0.cookieHeader)" } ?? webVPN.cookieHeader
+            let combined = visitor.map { "\($0.cookieHeader); \(webVPN.cookieHeader)" } ?? webVPN.cookieHeader
             let cookie = WebVPNClient.normalizeCookieHeader(combined)
             attempts.append((.webVPN, cookie))
         }
@@ -329,9 +333,15 @@ final class CampusEntryStore: ObservableObject {
                 return try await operation(attempt.route, attempt.cookie)
             } catch let error as CampusEntryError {
                 if attempt.route == .webVPN, error == .authenticationRequired {
-                    if let bootstrapped = try? await client.bootstrapCASLogin(cookieHeader: attempt.cookie, route: .webVPN),
+                    let pureWebVPNCookie = WebVPNClient.normalizeCookieHeader(
+                        authProvider.webVPNSession?.cookieHeader ?? ""
+                    )
+                    let seedCookie = pureWebVPNCookie.isEmpty ? attempt.cookie : pureWebVPNCookie
+                    if let bootstrapped = try? await client.bootstrapCASLogin(cookieHeader: seedCookie, route: .webVPN),
                        !bootstrapped.isEmpty {
-                        authProvider.updateWebVPNCookieIfRefreshed(bootstrapped)
+                        if !pureWebVPNCookie.isEmpty && bootstrapped != pureWebVPNCookie {
+                            authProvider.updateWebVPNCookieIfRefreshed(bootstrapped)
+                        }
                         do {
                             return try await operation(.webVPN, bootstrapped)
                         } catch let retryError as CampusEntryError {

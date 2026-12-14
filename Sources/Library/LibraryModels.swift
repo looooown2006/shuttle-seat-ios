@@ -353,3 +353,77 @@ enum LibraryOpeningRule {
         }.map { $0.seat }
     }
 }
+
+struct LibraryTimeSegment: Equatable, Identifiable {
+    var startMinutes: Int
+    var endMinutes: Int
+
+    var id: String { "\(startMinutes)-\(endMinutes)" }
+    var durationMinutes: Int { max(0, endMinutes - startMinutes) }
+    var startTime: String { LibraryTimeSlotSplitter.formatHHmmss(startMinutes) }
+    var endTime: String { LibraryTimeSlotSplitter.formatHHmmss(endMinutes) }
+    var label: String {
+        "\(LibraryTimeSlotSplitter.formatHHmm(startMinutes))-\(LibraryTimeSlotSplitter.formatHHmm(endMinutes))"
+    }
+}
+
+enum LibraryTimeSlotSplitter {
+    static func parseMinutes(_ raw: String) -> Int? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let timePart = trimmed.split(separator: " ").last.map(String.init) ?? trimmed
+        let parts = timePart.split(separator: ":")
+        guard parts.count >= 2,
+              let hour = Int(parts[0]),
+              let minute = Int(parts[1]),
+              (0...24).contains(hour),
+              (0..<60).contains(minute) else { return nil }
+        let total = hour * 60 + minute
+        return total <= 24 * 60 ? total : nil
+    }
+
+    static func formatHHmm(_ totalMinutes: Int) -> String {
+        let clamped = min(24 * 60, max(0, totalMinutes))
+        return String(format: "%02d:%02d", clamped / 60, clamped % 60)
+    }
+
+    static func formatHHmmss(_ totalMinutes: Int) -> String {
+        "\(formatHHmm(totalMinutes)):00"
+    }
+
+    static func split(
+        startMinutes: Int,
+        endMinutes: Int,
+        maxSegmentMinutes: Int?,
+        minSegmentMinutes: Int = 30
+    ) -> [LibraryTimeSegment] {
+        guard endMinutes > startMinutes else { return [] }
+        let total = endMinutes - startMinutes
+        let safeMin = max(5, minSegmentMinutes)
+        guard let limit = maxSegmentMinutes, limit >= safeMin, total > limit else {
+            return [LibraryTimeSegment(startMinutes: startMinutes, endMinutes: endMinutes)]
+        }
+
+        var segments: [LibraryTimeSegment] = []
+        var cursor = startMinutes
+        while cursor < endMinutes {
+            let nextEnd = min(endMinutes, cursor + limit)
+            let remainingAfter = endMinutes - nextEnd
+            if remainingAfter > 0 && remainingAfter < safeMin {
+                let combined = endMinutes - cursor
+                if combined >= safeMin * 2 {
+                    let firstHalf = min(limit, max(safeMin, combined - safeMin))
+                    let splitPoint = cursor + firstHalf
+                    segments.append(LibraryTimeSegment(startMinutes: cursor, endMinutes: splitPoint))
+                    segments.append(LibraryTimeSegment(startMinutes: splitPoint, endMinutes: endMinutes))
+                    break
+                }
+            }
+            if nextEnd - cursor >= safeMin || segments.isEmpty {
+                segments.append(LibraryTimeSegment(startMinutes: cursor, endMinutes: nextEnd))
+            }
+            cursor = nextEnd
+        }
+        return segments
+    }
+}

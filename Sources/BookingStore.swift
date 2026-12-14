@@ -76,7 +76,7 @@ final class BookingStore: ObservableObject {
     private let handoffServer = LocalPaymentHandoffServer()
     private var handoffKeepAliveUntil: Date?
     private var schedulerTimer: Timer?
-    private var tickRunning = false
+    private var pendingDispatchPlanIds: Set<String> = []
     private var runningPlanIds = Set<String>()
     private var retryAfter: [String: Date] = [:]
     private var loginSeq: [AccountSlot: Int] = [:]
@@ -599,17 +599,22 @@ final class BookingStore: ObservableObject {
             handoffKeepAliveUntil = nil
             updateIdleTimer()
         }
-        guard hasScheduled, !tickRunning else { return }
-        tickRunning = true
-        defer { tickRunning = false }
+        guard hasScheduled else { return }
         let duePlans = plans.filter {
             $0.status == .scheduled
                 && $0.preflightAt <= now
                 && !runningPlanIds.contains($0.id)
+                && !pendingDispatchPlanIds.contains($0.id)
                 && (retryAfter[$0.id] ?? .distantPast) <= now
         }
         for plan in duePlans {
-            await executePlan(plan.id)
+            pendingDispatchPlanIds.insert(plan.id)
+            let planId = plan.id
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.pendingDispatchPlanIds.remove(planId) }
+                await self.executePlan(planId)
+            }
         }
     }
 
@@ -678,15 +683,13 @@ final class BookingStore: ObservableObject {
             )
             guard plans.contains(where: { $0.id == planId && $0.status == .scheduled }) else { return }
             if plan.seatMode == .auto {
-                let initialSelected = Array(SeatRanking.rankSeats(seats: seats, plan: plan).prefix(plan.accountIds.count))
-                guard initialSelected.count == plan.accountIds.count,
-                      initialSelected.allSatisfy(\.available),
-                      Set(initialSelected.map(\.seq)).count == initialSelected.count else {
+                let rankedAvailable = SeatRanking.rankSeats(seats: seats, plan: plan).filter(\.available)
+                guard !rankedAvailable.isEmpty else {
                     throw GatewayError("没有足够的可用座位完成自动选座")
                 }
             } else {
                 let availableSeats = seats.filter(\.available)
-                guard availableSeats.count >= plan.accountIds.count else {
+                guard !availableSeats.isEmpty else {
                     throw GatewayError("预选座位已不可用，且没有足够的可用空座完成自动退阶")
                 }
             }
@@ -1102,7 +1105,10 @@ final class BookingStore: ObservableObject {
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         guard let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode(PersistedState.self, from: data) else {
-            setNotice("本地记录读取失败，已使用空状态", error: true)
+            let backupName = "shuttle-seat-state.corrupt-\(Int(Date().timeIntervalSince1970)).json"
+            let backupURL = stateDirectoryURL.appendingPathComponent(backupName)
+            try? FileManager.default.copyItem(at: url, to: backupURL)
+            setNotice("本地记录读取失败，已备份损坏文件并使用空状态", error: true)
             return
         }
         accounts = decoded.accounts

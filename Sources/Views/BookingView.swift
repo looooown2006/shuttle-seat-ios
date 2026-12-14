@@ -366,16 +366,6 @@ struct BookingView: View {
                     Text("\(route.label) · \(route.depart) · \(route.statusText)").tag(route.id)
                 }
             }
-            .onChange(of: selectedRouteId) { newRouteId in
-                seatRequestSeq += 1
-                seats = []
-                manualSeatA = nil
-                manualSeatB = nil
-                saveFeedback = ""
-                if seatMode == .manual && !newRouteId.isEmpty {
-                    scheduleSeatRefresh()
-                }
-            }
 
             if let route = selectedRoute {
                 HStack(spacing: 8) {
@@ -394,6 +384,21 @@ struct BookingView: View {
                 }
             }
         }
+        Color.clear
+            .frame(height: 0)
+            .listRowInsets(EdgeInsets())
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
+            .onChange(of: selectedRouteId) { newRouteId in
+                seatRequestSeq += 1
+                seats = []
+                manualSeatA = nil
+                manualSeatB = nil
+                saveFeedback = ""
+                if seatMode == .manual && !newRouteId.isEmpty {
+                    scheduleSeatRefresh()
+                }
+            }
     }
 
     private var seatStrategySection: some View {

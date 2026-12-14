@@ -213,7 +213,12 @@ struct CampusEntryView: View {
         let param = ordered.count == CampusLocation.allCases.count
             ? "全部"
             : ordered.map(\.title).joined(separator: ",")
-        UIPasteboard.general.string = "shuttleseat://campus-entry/book?campus=\(param)"
+        var components = URLComponents()
+        components.scheme = "shuttleseat"
+        components.host = "campus-entry"
+        components.path = "/book"
+        components.queryItems = [URLQueryItem(name: "campus", value: param)]
+        UIPasteboard.general.string = components.string ?? "shuttleseat://campus-entry/book"
         copiedLink = true
         campusEntryStore.setNotice("已复制 URL 触发链接（\(CampusLocation.formattedSummary(ordered))）")
     }
