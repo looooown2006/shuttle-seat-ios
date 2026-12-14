@@ -1092,4 +1092,43 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
         XCTAssertEqual(sessions[0].appId, 177)
         XCTAssertEqual(sessions[0].statusText, "已完成")
     }
+
+    @MainActor
+    func testLibraryStoreIgnoresCancellationErrors() async {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.protocolClasses = [MockCampusURLProtocol.self]
+        let mockClient = LibraryClient(session: URLSession(configuration: config))
+
+        let auth = MockWebVPNAuth()
+        auth.webVPNSession = WebVPNSession(cookieHeader: "wengine_vpn_ticketwebvpn_bucm_edu_cn=mock-ticket")
+        let store = LibraryStore(
+            authProvider: auth,
+            client: mockClient,
+            stateDirectory: tempDir,
+            autoStartScheduler: false,
+            enableNotifications: false
+        )
+
+        MockCampusURLProtocol.handler = { _ in
+            throw URLError(.cancelled)
+        }
+
+        await store.refreshOverview()
+        XCTAssertFalse(store.isError)
+        XCTAssertTrue(store.statusMessage.isEmpty)
+
+        await store.loadSeats(roomId: 10, date: "2026-12-14")
+        XCTAssertFalse(store.isError)
+        XCTAssertTrue(store.statusMessage.isEmpty)
+
+        await store.loadStudyRooms(kindId: 1, date: "2026-12-14")
+        XCTAssertFalse(store.isError)
+        XCTAssertTrue(store.statusMessage.isEmpty)
+
+        await store.refreshMyReservations()
+        XCTAssertFalse(store.isError)
+        XCTAssertTrue(store.statusMessage.isEmpty)
+    }
 }

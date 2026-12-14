@@ -146,7 +146,10 @@ final class LibraryStore: ObservableObject {
             if selectedFloorId == nil { selectedFloorId = floors.first?.id }
             if selectedRoomId == nil { selectedRoomId = floors.first?.children.first?.id }
             setNotice("图书馆信息已更新")
-        } catch { setNotice(error.localizedDescription, error: true) }
+        } catch {
+            if Self.isCancellation(error) { return }
+            setNotice(error.localizedDescription, error: true)
+        }
     }
 
     func loadSeats(roomId: Int, date: String) async {
@@ -157,9 +160,14 @@ final class LibraryStore: ObservableObject {
         do {
             let auth = try await ensureSession()
             let result = try await client.fetchSeats(roomId: roomId, date: date, cookieHeader: auth.cookieHeader, token: auth.user.token)
-            if sequence == seatLoadSequence { seats = result }
+            if sequence == seatLoadSequence {
+                seats = result
+                if isError { setNotice("") }
+            }
         } catch {
-            if sequence == seatLoadSequence { setNotice(error.localizedDescription, error: true) }
+            if sequence == seatLoadSequence && !Self.isCancellation(error) {
+                setNotice(error.localizedDescription, error: true)
+            }
         }
         _ = await floorplanTask
         if sequence == seatLoadSequence { isLoadingSeats = false }
@@ -184,7 +192,11 @@ final class LibraryStore: ObservableObject {
         do {
             let auth = try await ensureSession()
             studyRooms = try await client.fetchStudyRooms(kindId: kindId, date: date, cookieHeader: auth.cookieHeader, token: auth.user.token)
-        } catch { setNotice(error.localizedDescription, error: true) }
+            if isError { setNotice("") }
+        } catch {
+            if Self.isCancellation(error) { return }
+            setNotice(error.localizedDescription, error: true)
+        }
     }
 
     func searchMembers(keyword: String) async throws -> [LibraryMemberCandidate] {
@@ -238,7 +250,11 @@ final class LibraryStore: ObservableObject {
             let auth = try await ensureSession()
             let range = Self.reservationQueryDateRange()
             myReservations = try await client.fetchMyReservations(beginDate: range.begin, endDate: range.end, cookieHeader: auth.cookieHeader, token: auth.user.token)
-        } catch { setNotice(error.localizedDescription, error: true) }
+            if isError { setNotice("") }
+        } catch {
+            if Self.isCancellation(error) { return }
+            setNotice(error.localizedDescription, error: true)
+        }
     }
     func endReservationEarly(uuid: String) async { await reservationAction(uuid: uuid, early: true) }
     func cancelReservation(uuid: String) async { await reservationAction(uuid: uuid, early: false) }
@@ -408,7 +424,16 @@ final class LibraryStore: ObservableObject {
             if early { try await client.endReservationEarly(uuid: uuid, cookieHeader: auth.cookieHeader, token: auth.user.token) }
             else { try await client.cancelReservation(uuid: uuid, cookieHeader: auth.cookieHeader, token: auth.user.token) }
             await refreshMyReservations()
-        } catch { setNotice(error.localizedDescription, error: true) }
+        } catch {
+            if Self.isCancellation(error) { return }
+            setNotice(error.localizedDescription, error: true)
+        }
+    }
+
+    private static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+        return false
     }
     private func persist() {
         let state = PersistedState(plans: plans, records: Array(records.suffix(100)), favoriteSeatKeys: favoriteSeatKeys, companions: companions)

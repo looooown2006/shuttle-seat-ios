@@ -1,12 +1,22 @@
 import SwiftUI
 
+private enum PlansCategoryFilter: String, CaseIterable, Identifiable {
+    case all = "全部"
+    case shuttle = "班车"
+    case library = "图书馆"
+
+    var id: String { rawValue }
+}
+
 struct PlansAndOrdersView: View {
     @EnvironmentObject private var store: BookingStore
     @EnvironmentObject private var libraryStore: LibraryStore
     @Binding var paymentSheetItem: PaymentSheetPayload?
 
+    @State private var selectedFilter: PlansCategoryFilter = .all
     @State private var showClearHistoryConfirm = false
     @State private var missingPaymentMessage: String?
+    @State private var localNotice: String = ""
 
     private var activePlans: [BookingPlan] {
         store.plans.filter { $0.status == .scheduled || $0.status == .running }
@@ -44,39 +54,66 @@ struct PlansAndOrdersView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    Picker("分类", selection: $selectedFilter) {
+                        ForEach(PlansCategoryFilter.allCases) { filter in
+                            Text(filterTitle(for: filter)).tag(filter)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                    .listRowBackground(Color.clear)
+                }
+
                 if store.isKeepingAwake {
                     Section {
                         KeepAliveBanner(isBackgroundRunning: store.isBackgroundKeepAliveRunning)
                     }
                 }
 
-                if !store.statusMessage.isEmpty {
+                if !localNotice.isEmpty {
+                    Section {
+                        NoticeBanner(message: localNotice, isError: false)
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(Color.clear)
+                    }
+                }
+
+                if store.isError && !store.statusMessage.isEmpty {
                     Section {
                         NoticeBanner(
                             message: store.statusMessage,
-                            isError: store.isError
+                            isError: true
                         )
                         .listRowInsets(EdgeInsets())
                         .listRowBackground(Color.clear)
                     }
                 }
 
-                if !libraryStore.statusMessage.isEmpty {
+                if libraryStore.isError && !libraryStore.statusMessage.isEmpty {
                     Section {
                         NoticeBanner(
                             message: libraryStore.statusMessage,
-                            isError: libraryStore.isError
+                            isError: true
                         )
                         .listRowInsets(EdgeInsets())
                         .listRowBackground(Color.clear)
                     }
                 }
 
-                shuttleActivePlansSection
-                shuttleOrdersSection
-                libraryPlansSection
-                libraryRecordsSection
-                shuttleHistoryPlansSection
+                if selectedFilter == .all || selectedFilter == .shuttle {
+                    shuttleActivePlansSection
+                    shuttleOrdersSection
+                }
+                if selectedFilter == .all || selectedFilter == .library {
+                    libraryPlansSection
+                    if selectedFilter == .library || !recentLibraryRecords.isEmpty {
+                        libraryRecordsSection
+                    }
+                }
+                if selectedFilter == .shuttle || (selectedFilter == .all && !historyPlans.isEmpty) {
+                    shuttleHistoryPlansSection
+                }
             }
             .navigationTitle("计划与订单")
             .toolbar {
@@ -208,6 +245,19 @@ struct PlansAndOrdersView: View {
 
     // MARK: - Actions
 
+    private func filterTitle(for filter: PlansCategoryFilter) -> String {
+        switch filter {
+        case .all:
+            return "全部"
+        case .shuttle:
+            let count = activePlans.count + store.tasks.reduce(0) { $0 + $1.activePayableOrderCount() }
+            return count > 0 ? "班车 (\(count))" : "班车"
+        case .library:
+            let count = activeLibraryPlans.count
+            return count > 0 ? "图书馆 (\(count))" : "图书馆"
+        }
+    }
+
     private func clearAllHistory() {
         let removedShuttle = store.clearHistory()
         let removedLibrary = libraryStore.records.count
@@ -216,7 +266,7 @@ struct PlansAndOrdersView: View {
         }
         let total = removedShuttle + removedLibrary
         if total > 0 {
-            store.setNotice("已清理 \(total) 条历史记录")
+            localNotice = "已清理 \(total) 条历史记录"
         }
     }
 

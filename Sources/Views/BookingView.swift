@@ -668,6 +668,7 @@ struct BookingView: View {
                 scheduleSeatRefresh()
             }
         } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
             if currentSeq == routeRequestSeq {
                 if routes.isEmpty {
                     hasAutoLoadedRoutes = false
@@ -711,6 +712,7 @@ struct BookingView: View {
             saveFeedback = ""
             store.setNotice("已加载 \(seats.count) 个实时座位")
         } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
             if currentSeq == seatRequestSeq {
                 saveFeedback = error.localizedDescription
                 saveFeedbackIsError = true

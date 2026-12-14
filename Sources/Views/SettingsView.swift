@@ -68,13 +68,6 @@ struct SettingsView: View {
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("设置")
             .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button(editMode.isEditing ? "完成" : "编辑") {
-                        withAnimation {
-                            editMode = editMode.isEditing ? .inactive : .active
-                        }
-                    }
-                }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
                     Button("完成") {
@@ -327,11 +320,7 @@ struct SettingsView: View {
     }
 
     private var defaultPreferencesSection: some View {
-        Section("默认选座偏好") {
-            Text("按顺序优先选座，点右上角「编辑」可拖动排序")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
+        Section {
             ForEach(store.defaultSeatPreferences) { pref in
                 let rank = (store.defaultSeatPreferences.firstIndex(of: pref) ?? 0) + 1
                 HStack(spacing: 10) {
@@ -363,6 +352,18 @@ struct SettingsView: View {
                 store.setNotice("已恢复默认选座偏好")
             }
             .tint(AppTheme.accent)
+        } header: {
+            HStack {
+                Text("班车默认选座偏好")
+                Spacer()
+                Button(editMode.isEditing ? "完成" : "排序") {
+                    withAnimation {
+                        editMode = editMode.isEditing ? .inactive : .active
+                    }
+                }
+                .font(.caption.weight(.semibold))
+                .textCase(nil)
+            }
         }
     }
 

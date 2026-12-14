@@ -532,6 +532,7 @@ struct LibraryView: View {
             )
 
             LibrarySeatMapView(
+                roomTitle: currentRoom?.name ?? "",
                 seats: libraryStore.seats,
                 floorplanData: currentRoom.flatMap { libraryStore.floorplanImages[$0.id] },
                 isLoadingFloorplan: libraryStore.isLoadingFloorplan,

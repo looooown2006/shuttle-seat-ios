@@ -286,6 +286,7 @@ private enum LibrarySeatListFilter: String, CaseIterable, Identifiable {
 // MARK: - Main Interactive Seat Map View
 
 struct LibrarySeatMapView: View {
+    var roomTitle: String = ""
     let seats: [LibrarySeat]
     let floorplanData: Data?
     let isLoadingFloorplan: Bool
@@ -304,11 +305,13 @@ struct LibrarySeatMapView: View {
     @State private var searchText: String = ""
     @State private var listFilter: LibrarySeatListFilter = .all
     @State private var cachedFloorplanImage: UIImage?
+    @State private var isFullScreenPresented = false
 
     private let minZoom: CGFloat = 1.0
     private let maxZoom: CGFloat = 3.5
 
     init(
+        roomTitle: String = "",
         seats: [LibrarySeat],
         floorplanData: Data?,
         isLoadingFloorplan: Bool,
@@ -320,6 +323,7 @@ struct LibrarySeatMapView: View {
         onToggleFavorite: @escaping (LibrarySeat) -> Void,
         onBookSeatNow: ((LibrarySeat) -> Void)? = nil
     ) {
+        self.roomTitle = roomTitle
         self.seats = seats
         self.floorplanData = floorplanData
         self.isLoadingFloorplan = isLoadingFloorplan
@@ -392,6 +396,9 @@ struct LibrarySeatMapView: View {
                         withAnimation(.easeOut(duration: 0.18)) {
                             displayMode = .list
                         }
+                    },
+                    onRequestFullScreen: {
+                        isFullScreenPresented = true
                     }
                 )
             } else {
@@ -448,6 +455,22 @@ struct LibrarySeatMapView: View {
                 inspectedSeatId = nil
             }
         }
+        .fullScreenCover(isPresented: $isFullScreenPresented) {
+            LibraryFloorplanFullScreenView(
+                roomTitle: roomTitle.isEmpty ? (seats.first?.roomName ?? "座位平面图") : roomTitle,
+                seats: seats,
+                floorplanImage: cachedFloorplanImage,
+                isLoadingFloorplan: isLoadingFloorplan,
+                beginTime: beginTime,
+                endTime: endTime,
+                selectedSeatIds: selectedSeatIds,
+                favoriteSeatIds: favoriteSeatIds,
+                inspectedSeatId: $inspectedSeatId,
+                onSelectSeat: onSelectSeat,
+                onToggleFavorite: onToggleFavorite,
+                onBookSeatNow: onBookSeatNow
+            )
+        }
     }
 
     // MARK: - Top Toolbar & Legend
@@ -458,6 +481,29 @@ struct LibrarySeatMapView: View {
             Spacer(minLength: 4)
             if displayMode == .floorplan {
                 zoomControls
+                Button {
+                    isFullScreenPresented = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.caption2.weight(.bold))
+                        Text("大图")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(AppTheme.accent)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(
+                        AppTheme.accent.opacity(0.16),
+                        in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
+                            .stroke(AppTheme.accent.opacity(0.45), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(seats.isEmpty && cachedFloorplanImage == nil)
             } else {
                 Text("可用 \(availableSeatCount)/\(seats.count)")
                     .font(.caption.weight(.medium).monospacedDigit())
@@ -666,6 +712,8 @@ private struct LibraryFloorplanCanvas: View {
     let maxZoom: CGFloat
     let onTapSeat: (LibrarySeat) -> Void
     let onSwitchToList: () -> Void
+    var isFullScreen: Bool = false
+    var onRequestFullScreen: (() -> Void)? = nil
 
     @GestureState private var gestureScale: CGFloat = 1.0
     @GestureState private var gestureDrag: CGSize = .zero
@@ -756,13 +804,7 @@ private struct LibraryFloorplanCanvas: View {
 
             statusOverlays
         }
-        .aspectRatio(clampedCardAspect, contentMode: .fit)
-        .frame(minHeight: 220, maxHeight: 400)
-        .clipShape(RoundedRectangle(cornerRadius: AppTheme.cardRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: AppTheme.cardRadius, style: .continuous)
-                .stroke(Color.secondary.opacity(0.28), lineWidth: 1)
-        )
+        .modifier(FloorplanContainerModifier(isFullScreen: isFullScreen, aspect: clampedCardAspect))
     }
 
     @ViewBuilder
@@ -844,6 +886,24 @@ private struct LibraryFloorplanCanvas: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
                 .background(.ultraThinMaterial, in: Capsule())
+            } else if !isFullScreen, let onRequestFullScreen, (!mappableSeats.isEmpty || floorplanImage != nil) {
+                HStack {
+                    Spacer(minLength: 0)
+                    Button(action: onRequestFullScreen) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                .font(.caption2.weight(.bold))
+                            Text("全屏选座")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.65), in: Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.25), lineWidth: 0.8))
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
         .padding(10)
@@ -1514,6 +1574,295 @@ private struct LibrarySeatInspectorCard: View {
                 .buttonStyle(.plain)
                 .disabled(!canQuickBook)
                 .opacity(canQuickBook ? 1 : 0.6)
+            }
+        }
+    }
+}
+
+// MARK: - Full-Screen Floorplan Container & Viewer
+
+private struct FloorplanContainerModifier: ViewModifier {
+    let isFullScreen: Bool
+    let aspect: CGFloat
+
+    func body(content: Content) -> some View {
+        if isFullScreen {
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            content
+                .aspectRatio(aspect, contentMode: .fit)
+                .frame(minHeight: 220, maxHeight: 400)
+                .clipShape(RoundedRectangle(cornerRadius: AppTheme.cardRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: AppTheme.cardRadius, style: .continuous)
+                        .stroke(Color.secondary.opacity(0.28), lineWidth: 1)
+                )
+        }
+    }
+}
+
+private struct LibraryFloorplanFullScreenView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let roomTitle: String
+    let seats: [LibrarySeat]
+    let floorplanImage: UIImage?
+    let isLoadingFloorplan: Bool
+    let beginTime: String
+    let endTime: String
+    let selectedSeatIds: [Int]
+    let favoriteSeatIds: Set<Int>
+    @Binding var inspectedSeatId: Int?
+    let onSelectSeat: (LibrarySeat) -> Void
+    let onToggleFavorite: (LibrarySeat) -> Void
+    let onBookSeatNow: ((LibrarySeat) -> Void)?
+
+    @State private var zoomScale: CGFloat = 1.35
+    @State private var panOffset: CGSize = .zero
+
+    private let minZoom: CGFloat = 1.0
+    private let maxZoom: CGFloat = 5.0
+
+    private var selectedRankMap: [Int: Int] {
+        var map: [Int: Int] = [:]
+        for (index, devId) in selectedSeatIds.enumerated() {
+            map[devId] = index + 1
+        }
+        return map
+    }
+
+    private var availabilityByDevId: [Int: LibrarySeatAvailability] {
+        var map: [Int: LibrarySeatAvailability] = [:]
+        for seat in seats {
+            map[seat.devId] = seat.availability(from: beginTime, to: endTime)
+        }
+        return map
+    }
+
+    private var availableSeatCount: Int {
+        availabilityByDevId.values.filter { $0 == .available || $0 == .partiallyOccupied }.count
+    }
+
+    private var inspectedSeat: LibrarySeat? {
+        guard let inspectedSeatId else { return nil }
+        return seats.first { $0.devId == inspectedSeatId }
+    }
+
+    var body: some View {
+        let rankMap = selectedRankMap
+        let availabilityMap = availabilityByDevId
+
+        ZStack {
+            Color(red: 0.06, green: 0.08, blue: 0.11)
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                headerBar
+                legendAndSelectionBar(rankMap: rankMap)
+
+                ZStack(alignment: .bottom) {
+                    LibraryFloorplanCanvas(
+                        seats: seats,
+                        floorplanImage: floorplanImage,
+                        isLoadingFloorplan: isLoadingFloorplan,
+                        availabilityByDevId: availabilityMap,
+                        selectedRankMap: rankMap,
+                        favoriteSeatIds: favoriteSeatIds,
+                        inspectedSeatId: inspectedSeatId,
+                        zoomScale: $zoomScale,
+                        panOffset: $panOffset,
+                        minZoom: minZoom,
+                        maxZoom: maxZoom,
+                        onTapSeat: { seat in
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                inspectedSeatId = seat.devId
+                            }
+                        },
+                        onSwitchToList: { dismiss() },
+                        isFullScreen: true
+                    )
+
+                    if let seat = inspectedSeat {
+                        let state = availabilityMap[seat.devId] ?? seat.availability(from: beginTime, to: endTime)
+                        LibrarySeatInspectorCard(
+                            seat: seat,
+                            availability: state,
+                            beginTime: beginTime,
+                            endTime: endTime,
+                            selectionRank: rankMap[seat.devId],
+                            hasAnySelection: !selectedSeatIds.isEmpty,
+                            isFavorite: favoriteSeatIds.contains(seat.devId),
+                            onToggleFavorite: { onToggleFavorite(seat) },
+                            onSelectSeat: { onSelectSeat(seat) },
+                            onBookSeatNow: onBookSeatNow.map { handler in
+                                {
+                                    handler(seat)
+                                    dismiss()
+                                }
+                            },
+                            onDismiss: {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    inspectedSeatId = nil
+                                }
+                            }
+                        )
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 12)
+                        .shadow(color: .black.opacity(0.45), radius: 14, y: 4)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(roomTitle)
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Text("空闲 \(availableSeatCount)/\(seats.count) · 双指缩放或双击放大")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.68))
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            HStack(spacing: 2) {
+                Button {
+                    adjustZoom(by: -0.6)
+                } label: {
+                    Image(systemName: "minus")
+                        .font(.caption2.weight(.bold))
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .disabled(zoomScale <= minZoom + 0.01)
+                .opacity(zoomScale <= minZoom + 0.01 ? 0.35 : 1)
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        zoomScale = minZoom
+                        panOffset = .zero
+                    }
+                } label: {
+                    Text("\(Int(round(zoomScale * 100)))%")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .frame(minWidth: 42, minHeight: 28)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    adjustZoom(by: 0.6)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.caption2.weight(.bold))
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .disabled(zoomScale >= maxZoom - 0.01)
+                .opacity(zoomScale >= maxZoom - 0.01 ? 0.35 : 1)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous))
+
+            Button("完成") {
+                dismiss()
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(AppTheme.accent, in: Capsule())
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Color.black.opacity(0.35))
+    }
+
+    private func legendAndSelectionBar(rankMap: [Int: Int]) -> some View {
+        let seatById = Dictionary(seats.map { ($0.devId, $0) }, uniquingKeysWith: { first, _ in first })
+        return VStack(alignment: .leading, spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    fullScreenLegendDot("空闲", color: AppTheme.success)
+                    fullScreenLegendDot("部分占用", color: AppTheme.warning)
+                    fullScreenLegendDot("冲突", color: AppTheme.danger)
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(AppTheme.accent.opacity(0.24))
+                            .frame(width: 10, height: 10)
+                            .overlay(Circle().stroke(AppTheme.accent, lineWidth: 1.5))
+                        Text("已选 \(selectedSeatIds.count)")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                }
+                .padding(.horizontal, 14)
+            }
+
+            if !selectedSeatIds.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(selectedSeatIds.enumerated()), id: \.offset) { index, devId in
+                            let rank = rankMap[devId] ?? (index + 1)
+                            let name = seatById[devId]?.devName ?? "#\(devId)"
+                            Button {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    inspectedSeatId = devId
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text("\(rank)")
+                                        .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                        .foregroundStyle(.white)
+                                        .frame(width: 15, height: 15)
+                                        .background(AppTheme.accent, in: Circle())
+                                    Text(name)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                }
+                                .padding(.leading, 4)
+                                .padding(.trailing, 8)
+                                .padding(.vertical, 3)
+                                .background(AppTheme.accent.opacity(0.28), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                }
+            }
+        }
+        .padding(.vertical, 6)
+        .background(Color.black.opacity(0.22))
+    }
+
+    private func fullScreenLegendDot(_ label: String, color: Color) -> some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(color)
+                .frame(width: 8, height: 8)
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.75))
+        }
+    }
+
+    private func adjustZoom(by delta: CGFloat) {
+        let next = min(maxZoom, max(minZoom, zoomScale + delta))
+        withAnimation(.easeOut(duration: 0.2)) {
+            zoomScale = next
+            if next <= minZoom + 0.01 {
+                panOffset = .zero
             }
         }
     }
