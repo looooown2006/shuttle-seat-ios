@@ -124,7 +124,14 @@ final class CampusEntryStore: ObservableObject {
             profile.isDefault = true
             upsertProfile(profile)
         } catch {
-            setNotice(Self.failureMessage(error, hasVisitorSession: authProvider.visitorSession != nil), error: true)
+            setNotice(
+                Self.failureMessage(
+                    error,
+                    hasVisitorSession: authProvider.visitorSession != nil,
+                    hasWebVPNSession: authProvider.webVPNSession != nil
+                ),
+                error: true
+            )
         }
     }
 
@@ -222,7 +229,11 @@ final class CampusEntryStore: ObservableObject {
                 return outcome
             }
         } catch {
-            let message = Self.failureMessage(error, hasVisitorSession: authProvider.visitorSession != nil)
+            let message = Self.failureMessage(
+                error,
+                hasVisitorSession: authProvider.visitorSession != nil,
+                hasWebVPNSession: authProvider.webVPNSession != nil
+            )
             setNotice(message, error: true)
             return .failure(message)
         }
@@ -296,17 +307,14 @@ final class CampusEntryStore: ObservableObject {
         let visitor = authProvider.visitorSession
         let webVPN = authProvider.webVPNSession
         var attempts: [(route: CampusEntryRoute, cookie: String)] = []
-        if let visitor = visitor {
-            let route: CampusEntryRoute = visitor.viaWebVPN ? .webVPN : .direct
-            let cookie = route == .webVPN
-                ? WebVPNClient.normalizeCookieHeader("\(webVPN?.cookieHeader ?? ""); \(visitor.cookieHeader)")
-                : WebVPNClient.normalizeCookieHeader(visitor.cookieHeader)
-            attempts.append((route, cookie))
-        }
-        if let webVPN = webVPN, !attempts.contains(where: { $0.route == .webVPN }) {
+        if let webVPN = webVPN {
             let combined = visitor.map { "\(webVPN.cookieHeader); \($0.cookieHeader)" } ?? webVPN.cookieHeader
             let cookie = WebVPNClient.normalizeCookieHeader(combined)
             attempts.append((.webVPN, cookie))
+        }
+        if let visitor = visitor, !visitor.viaWebVPN {
+            let cookie = WebVPNClient.normalizeCookieHeader(visitor.cookieHeader)
+            attempts.append((.direct, cookie))
         }
         return attempts
     }
@@ -320,6 +328,18 @@ final class CampusEntryStore: ObservableObject {
             do {
                 return try await operation(attempt.route, attempt.cookie)
             } catch let error as CampusEntryError {
+                if attempt.route == .webVPN, error == .authenticationRequired {
+                    if let bootstrapped = try? await client.bootstrapCASLogin(cookieHeader: attempt.cookie, route: .webVPN),
+                       !bootstrapped.isEmpty {
+                        authProvider.updateWebVPNCookieIfRefreshed(bootstrapped)
+                        do {
+                            return try await operation(.webVPN, bootstrapped)
+                        } catch let retryError as CampusEntryError {
+                            guard retryError.allowsRouteFallback, index + 1 < attempts.count else { throw retryError }
+                            continue
+                        }
+                    }
+                }
                 guard error.allowsRouteFallback, index + 1 < attempts.count else { throw error }
             }
         }
@@ -366,21 +386,28 @@ final class CampusEntryStore: ObservableObject {
         try data.write(to: url, options: .atomic)
     }
 
-    private static func failureMessage(_ error: Error, hasVisitorSession: Bool = true) -> String {
+    private static func failureMessage(
+        _ error: Error,
+        hasVisitorSession: Bool = true,
+        hasWebVPNSession: Bool = false
+    ) -> String {
         if let error = error as? CampusEntryError {
-            if !hasVisitorSession {
+            if !hasWebVPNSession && !hasVisitorSession {
                 switch error {
                 case .authenticationRequired:
-                    return "请先完成「访客微信会话」扫码登录（预约入校为校外访客通道，仅登录 WebVPN 无法提交）。"
+                    return "请先登录「校园 WebVPN」（或备用访客微信会话）后再提交入校申请。"
                 case .applicationUnavailable(let detail):
                     let trimmed = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     if !trimmed.isEmpty {
-                        return "入校平台未接受此申请：\(trimmed)（请确认已完成「访客微信会话」扫码登录）"
+                        return "入校平台未接受此申请：\(trimmed)（请确认已完成 WebVPN 或访客登录）"
                     }
-                    return "入校平台未接受此申请，请先完成「访客微信会话」扫码登录（仅登录 WebVPN 无法提交校外入校通道）。"
+                    return "入校平台未接受此申请，请先登录「校园 WebVPN」或「访客微信会话」。"
                 default:
                     break
                 }
+            }
+            if hasWebVPNSession && !hasVisitorSession && error == .authenticationRequired {
+                return "WebVPN 校内认证未生效或已过期，请重新登录 WebVPN（或改用访客微信会话）。"
             }
             return error.localizedDescription
         }

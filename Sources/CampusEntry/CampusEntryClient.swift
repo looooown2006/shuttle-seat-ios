@@ -460,6 +460,119 @@ final class CampusEntryClient {
         }
     }
 
+    /// Triggers `workflow.bucm.edu.cn` CAS SSO (`/site/login/cas-login`) using the active WebVPN session
+    /// so Wengine binds the backend `eai-sess` cookie without requiring separate visitor WeChat QR login.
+    func bootstrapCASLogin(cookieHeader: String, route: CampusEntryRoute = .webVPN) async throws -> String {
+        let normalized = WebVPNClient.normalizeCookieHeader(cookieHeader)
+        guard !normalized.isEmpty else { throw CampusEntryError.authenticationRequired }
+        let viaWebVPN = route == .webVPN
+        let base = Self.baseURL(route)
+        var components = URLComponents(url: base.appendingPathComponent("site/login/cas-login"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [
+            URLQueryItem(name: "redirect_url", value: "https://workflow.bucm.edu.cn/newservice/fe/site/m_portalHome")
+        ]
+        guard var currentURL = components?.url else { throw CampusEntryError.invalidResponse }
+
+        let cookieHost = viaWebVPN ? "webvpn.bucm.edu.cn" : WebVPNTargetHost.workflow.rawValue
+        var currentCookie = normalized
+        var previousReferer = base.absoluteString
+
+        for _ in 0..<8 {
+            try Task.checkCancellation()
+            var request = URLRequest(url: currentURL)
+            request.httpMethod = "GET"
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.timeoutInterval = 20
+            request.setValue(previousReferer, forHTTPHeaderField: "Referer")
+            request.httpShouldHandleCookies = false
+            if currentURL.host?.lowercased() == cookieHost, !currentCookie.isEmpty {
+                request.setValue(currentCookie, forHTTPHeaderField: "Cookie")
+            }
+
+            let urlResponse: URLResponse
+            do {
+                (_, urlResponse) = try await session.data(for: request)
+            } catch {
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                    throw CancellationError()
+                }
+                throw CampusEntryError.transport
+            }
+
+            guard let response = urlResponse as? HTTPURLResponse else {
+                throw CampusEntryError.invalidResponse
+            }
+
+            if let responseURL = response.url, responseURL.host?.lowercased() == cookieHost {
+                var headers: [String: String] = [:]
+                for (key, value) in response.allHeaderFields {
+                    if let keyString = key as? String, let valueString = value as? String {
+                        headers[keyString] = valueString
+                    }
+                }
+                let setCookies = HTTPCookie.cookies(withResponseHeaderFields: headers, for: responseURL)
+                    .filter { cookie in
+                        let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                        return domain == cookieHost
+                    }
+                if !setCookies.isEmpty {
+                    let appended = setCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+                    currentCookie = WebVPNClient.normalizeCookieHeader("\(currentCookie); \(appended)")
+                }
+            }
+
+            guard (300..<400).contains(response.statusCode) else {
+                break
+            }
+            guard let location = response.value(forHTTPHeaderField: "Location")?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !location.isEmpty,
+                  let nextURL = Self.resolveSSOTargetURL(location, relativeTo: currentURL, viaWebVPN: viaWebVPN) else {
+                throw CampusEntryError.authenticationRequired
+            }
+            previousReferer = currentURL.absoluteString
+            currentURL = nextURL
+        }
+
+        return currentCookie.isEmpty ? normalized : currentCookie
+    }
+
+    static func resolveSSOTargetURL(_ raw: String, relativeTo baseURL: URL, viaWebVPN: Bool) -> URL? {
+        guard let url = URL(string: raw, relativeTo: baseURL)?.absoluteURL,
+              url.user == nil,
+              url.password == nil,
+              let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return nil
+        }
+        if viaWebVPN {
+            if host == "webvpn.bucm.edu.cn" {
+                guard scheme == "https", url.port == nil || url.port == 443 else { return nil }
+                return url
+            }
+            guard host.hasSuffix(".bucm.edu.cn"),
+                  scheme == "http" || scheme == "https" else {
+                return nil
+            }
+            let path = url.path.isEmpty ? "/" : url.path
+            return WebVPNURLRewriter.proxyURL(
+                scheme: scheme,
+                host: host,
+                port: url.port,
+                path: path,
+                query: url.query
+            )
+        } else {
+            guard scheme == "https",
+                  host.hasSuffix(".bucm.edu.cn"),
+                  url.port == nil || url.port == 443 else {
+                return nil
+            }
+            return url
+        }
+    }
+
     private static func baseURL(_ route: CampusEntryRoute) -> URL {
         return WebVPNURLRewriter.targetBaseURL(for: .workflow, viaWebVPN: route == .webVPN)
     }

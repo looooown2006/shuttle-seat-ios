@@ -18,6 +18,7 @@ struct PaymentWebSheet: View {
     @State private var webProgress: Double = 0
     @State private var webError: String?
     @State private var webReloadSeq = 0
+    @State private var shareItem: ShareablePaymentURL?
 
     private var isTrustedPaymentTarget: Bool {
         OfficialClient.isTrustedPaymentURL(handoff.paymentUrl)
@@ -55,6 +56,9 @@ struct PaymentWebSheet: View {
                     }
                 }
             }
+            .sheet(item: $shareItem) { item in
+                PaymentActivityShareSheet(items: [item.url])
+            }
         }
     }
 
@@ -88,11 +92,11 @@ struct PaymentWebSheet: View {
 
                 VStack(spacing: 10) {
                     Button {
-                        Task { @MainActor in await issueLink(channel: .local, openWeChat: true) }
+                        Task { @MainActor in await issueLink(channel: .local, openWeChat: false, presentShare: true) }
                     } label: {
                         PrimaryActionButtonLabel(
-                            title: (isIssuingLink && !issuingRemote) ? "正在生成本机链接…" : "复制本机链接并打开微信",
-                            icon: "doc.on.doc.fill",
+                            title: (isIssuingLink && !issuingRemote) ? "正在生成本机链接…" : "分享本机链接到微信",
+                            icon: "square.and.arrow.up",
                             isLoading: isIssuingLink && !issuingRemote
                         )
                     }
@@ -102,11 +106,11 @@ struct PaymentWebSheet: View {
 
                     if isPublicRelayConfigured {
                         Button {
-                            Task { @MainActor in await issueLink(channel: .remote, openWeChat: false) }
+                            Task { @MainActor in await issueLink(channel: .remote, openWeChat: false, presentShare: true) }
                         } label: {
                             PrimaryActionButtonLabel(
-                                title: (isIssuingLink && issuingRemote) ? "正在生成公网链接…" : "复制公网链接（发给他人）",
-                                icon: "link.badge.plus",
+                                title: (isIssuingLink && issuingRemote) ? "正在生成公网链接…" : "分享公网链接（发给他人）",
+                                icon: "paperplane.fill",
                                 isLoading: isIssuingLink && issuingRemote
                             )
                         }
@@ -132,8 +136,8 @@ struct PaymentWebSheet: View {
                 }
 
                 HStack(spacing: 18) {
-                    Button("仅复制本机链接") {
-                        Task { @MainActor in await issueLink(channel: .local, openWeChat: false) }
+                    Button("复制并打开微信") {
+                        Task { @MainActor in await issueLink(channel: .local, openWeChat: true) }
                     }
                     .font(.footnote)
                     .foregroundStyle(AppTheme.accent)
@@ -262,7 +266,11 @@ struct PaymentWebSheet: View {
     }
 
     @MainActor
-    private func issueLink(channel: PaymentHandoffChannel, openWeChat: Bool) async {
+    private func issueLink(
+        channel: PaymentHandoffChannel,
+        openWeChat: Bool,
+        presentShare: Bool = false
+    ) async {
         guard !isIssuingLink else { return }
         isIssuingLink = true
         issuingRemote = (channel == .remote)
@@ -277,7 +285,9 @@ struct PaymentWebSheet: View {
             UIPasteboard.general.string = result.url.absoluteString
             wechatLinkText = result.url.absoluteString
             wechatLinkIsPublic = result.isPublic
-            if openWeChat, let wxURL = URL(string: "weixin://") {
+            if presentShare {
+                shareItem = ShareablePaymentURL(url: result.url)
+            } else if openWeChat, let wxURL = URL(string: "weixin://") {
                 UIApplication.shared.open(wxURL) { success in
                     if !success {
                         DispatchQueue.main.async {
@@ -291,6 +301,21 @@ struct PaymentWebSheet: View {
             handoffError = error.localizedDescription
         }
     }
+}
+
+private struct ShareablePaymentURL: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct PaymentActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
 private struct PaymentGatewayWebView: UIViewRepresentable {

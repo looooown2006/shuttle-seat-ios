@@ -42,6 +42,7 @@ targets:
             CFBundleURLName: com.shuttleseat.ios.url
             CFBundleURLSchemes:
               - shuttleseat
+        NSPhotoLibraryAddUsageDescription: 保存登录二维码到相册，便于在微信扫一扫中一键识别授权
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: false
     dependencies:

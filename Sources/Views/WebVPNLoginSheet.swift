@@ -1,5 +1,6 @@
 import CoreImage
 import CoreImage.CIFilterBuiltins
+import Photos
 import SwiftUI
 import UIKit
 import WebKit
@@ -35,6 +36,10 @@ struct QRCodeImageView: View {
     }
 
     private func generateQRCode(from text: String) -> UIImage? {
+        Self.generateRawImage(from: text)
+    }
+
+    static func generateRawImage(from text: String) -> UIImage? {
         guard !text.isEmpty else { return nil }
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(text.utf8)
@@ -45,21 +50,105 @@ struct QRCodeImageView: View {
         }
         return UIImage(cgImage: cgImage)
     }
+
+    /// Renders a high-resolution QR code with a white quiet zone for reliable WeChat album scanning.
+    static func renderExportableImage(from text: String, dimension: CGFloat = 600, padding: CGFloat = 48) -> UIImage? {
+        guard let raw = generateRawImage(from: text) else { return nil }
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        format.opaque = true
+        let canvasSize = CGSize(width: dimension, height: dimension)
+        let renderer = UIGraphicsImageRenderer(size: canvasSize, format: format)
+        return renderer.image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(origin: .zero, size: canvasSize))
+            ctx.cgContext.interpolationQuality = .none
+            let drawRect = CGRect(
+                x: padding,
+                y: padding,
+                width: dimension - padding * 2,
+                height: dimension - padding * 2
+            )
+            raw.draw(in: drawRect)
+        }
+    }
+}
+
+private enum WeChatQuickJump {
+    static func saveQRAndOpenScan(link: String, onFeedback: @escaping @MainActor (String) -> Void) {
+        UIPasteboard.general.string = link
+        guard let qrImage = QRCodeImageView.renderExportableImage(from: link) else {
+            openWeChatURL(scanFirst: false, savedToPhotos: false, onFeedback: onFeedback)
+            return
+        }
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else {
+                Task { @MainActor in
+                    openWeChatURL(scanFirst: false, savedToPhotos: false, onFeedback: onFeedback)
+                }
+                return
+            }
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetChangeRequest.creationRequestForAsset(from: qrImage)
+            }) { success, _ in
+                Task { @MainActor in
+                    openWeChatURL(scanFirst: success, savedToPhotos: success, onFeedback: onFeedback)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private static func openWeChatURL(
+        scanFirst: Bool,
+        savedToPhotos: Bool,
+        onFeedback: @escaping @MainActor (String) -> Void
+    ) {
+        let primaryURL = URL(string: scanFirst ? "weixin://scanqrcode" : "weixin://")
+        let fallbackURL = URL(string: "weixin://")
+        guard let target = primaryURL ?? fallbackURL else {
+            onFeedback(savedToPhotos ? "二维码已存相册，请打开微信扫一扫选相册第一张" : "已复制链接，请前往微信粘贴打开")
+            return
+        }
+        UIApplication.shared.open(target, options: [:]) { opened in
+            DispatchQueue.main.async {
+                if opened {
+                    if savedToPhotos {
+                        onFeedback("二维码已存相册并打开微信扫一扫，点「相册」选第一张即可")
+                    } else {
+                        onFeedback("未授权相册，已复制链接并打开微信")
+                    }
+                } else if scanFirst, let fallback = fallbackURL {
+                    UIApplication.shared.open(fallback, options: [:]) { fallbackOpened in
+                        DispatchQueue.main.async {
+                            if fallbackOpened {
+                                onFeedback(savedToPhotos ? "二维码已存相册，请在微信扫一扫选第一张" : "已复制链接并打开微信")
+                            } else {
+                                onFeedback(savedToPhotos ? "二维码已存相册，请手动打开微信扫一扫" : "已复制链接，请手动打开微信")
+                            }
+                        }
+                    }
+                } else {
+                    onFeedback(savedToPhotos ? "二维码已存相册，请手动打开微信扫一扫" : "已复制链接，请手动打开微信粘贴打开")
+                }
+            }
+        }
+    }
 }
 
 // MARK: - WebVPN Login Sheet
 
 struct WebVPNLoginSheet: View {
     private enum LoginMode: String, CaseIterable, Identifiable {
-        case qr
         case web
+        case qr
 
         var id: String { rawValue }
 
         var title: String {
             switch self {
+            case .web: return "学号密码"
             case .qr: return "扫码登录"
-            case .web: return "网页登录"
             }
         }
     }
@@ -69,7 +158,7 @@ struct WebVPNLoginSheet: View {
     @EnvironmentObject private var webVPNStore: WebVPNStore
     @Environment(\.dismiss) private var dismiss
 
-    @State private var mode: LoginMode = .qr
+    @State private var mode: LoginMode = .web
 
     // QR Login State
     @State private var qrSession: QRSession?
@@ -202,14 +291,14 @@ struct WebVPNLoginSheet: View {
                 expiresAt: qrSession?.expiresAt,
                 isLoading: isStartingQR,
                 isExpired: isQRExpired,
-                tip: "使用微信或企业微信扫码，确认后自动保存",
+                tip: "点击存码并打开微信扫一扫，或使用其他设备扫码登录",
                 errorMessage: qrError,
                 feedbackMessage: copyFeedback,
                 primaryTitle: "刷新二维码",
                 primaryIcon: "arrow.clockwise",
                 primaryRequiresActiveQR: false,
                 onPrimary: { startWebVPNQR() },
-                secondaryTitle: "复制扫码链接",
+                secondaryTitle: "复制链接",
                 secondaryIcon: "doc.on.doc",
                 secondaryRequiresActiveQR: true,
                 onSecondary: {
@@ -217,7 +306,7 @@ struct WebVPNLoginSheet: View {
                     UIPasteboard.general.string = urlString
                     showCopyFeedback("已复制扫码链接")
                 },
-                wechatTitle: "在微信中打开",
+                wechatTitle: "存码扫一扫",
                 onOpenWeChat: {
                     guard let urlString = qrSession?.qrURL else { return }
                     openInWeChat(link: urlString)
@@ -433,19 +522,8 @@ struct WebVPNLoginSheet: View {
     }
 
     private func openInWeChat(link: String) {
-        UIPasteboard.general.string = link
-        guard let wechatURL = URL(string: "weixin://") else {
-            showCopyFeedback("已复制链接，请前往微信粘贴打开")
-            return
-        }
-        UIApplication.shared.open(wechatURL, options: [:]) { success in
-            DispatchQueue.main.async {
-                if success {
-                    showCopyFeedback("已复制链接并正在打开微信")
-                } else {
-                    showCopyFeedback("已复制链接，请手动打开微信粘贴访问")
-                }
-            }
+        WeChatQuickJump.saveQRAndOpenScan(link: link) { message in
+            showCopyFeedback(message)
         }
     }
 
@@ -685,11 +763,11 @@ struct VisitorLoginSheet: View {
                 expiresAt: qrSession?.expiresAt,
                 isLoading: isStartingQR,
                 isExpired: isQRExpired,
-                tip: "使用微信扫码登录，或复制链接到微信打开",
+                tip: "点击一键存码并跳微信扫一扫，点「相册」选第一张即可授权",
                 errorMessage: qrError,
                 feedbackMessage: copyFeedback,
-                primaryTitle: "复制链接到微信打开",
-                primaryIcon: "link",
+                primaryTitle: "一键存码并打开微信扫一扫",
+                primaryIcon: "qrcode.viewfinder",
                 primaryTint: AppTheme.wechatGreen,
                 primaryRequiresActiveQR: true,
                 onPrimary: {
@@ -943,19 +1021,8 @@ struct VisitorLoginSheet: View {
     }
 
     private func openInWeChat(link: String) {
-        UIPasteboard.general.string = link
-        guard let wechatURL = URL(string: "weixin://") else {
-            showCopyFeedback("已复制链接，请前往微信粘贴打开")
-            return
-        }
-        UIApplication.shared.open(wechatURL, options: [:]) { success in
-            DispatchQueue.main.async {
-                if success {
-                    showCopyFeedback("已复制链接并正在打开微信")
-                } else {
-                    showCopyFeedback("已复制链接，请手动打开微信粘贴打开")
-                }
-            }
+        WeChatQuickJump.saveQRAndOpenScan(link: link) { message in
+            showCopyFeedback(message)
         }
     }
 

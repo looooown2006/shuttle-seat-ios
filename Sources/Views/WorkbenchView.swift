@@ -101,6 +101,10 @@ struct WorkbenchView: View {
         }
     }
 
+    private var isCampusEntryAuthenticated: Bool {
+        webVPNStore.isWebVPNAuthenticated || webVPNStore.isVisitorAuthenticated
+    }
+
     private var campusEntryHeroBadge: (text: String, tone: StatusTone) {
         if campusEntryStore.isSubmitting {
             return ("提交中", .accent)
@@ -116,8 +120,8 @@ struct WorkbenchView: View {
         if campusEntryStore.defaultProfile == nil {
             return ("待配置", .warning)
         }
-        if !webVPNStore.isVisitorAuthenticated {
-            return ("需扫码", .warning)
+        if !isCampusEntryAuthenticated {
+            return ("需登录", .warning)
         }
         return ("可立即预约", .accent)
     }
@@ -129,7 +133,14 @@ struct WorkbenchView: View {
         let title = profile.label.isEmpty
             ? (profile.name.isEmpty ? "默认档案" : profile.name)
             : profile.label
-        let channel = webVPNStore.isVisitorAuthenticated ? "访客微信已就绪" : "需扫码访客微信"
+        let channel: String
+        if webVPNStore.isWebVPNAuthenticated {
+            channel = "校内 WebVPN 已就绪"
+        } else if webVPNStore.isVisitorAuthenticated {
+            channel = "访客微信已就绪"
+        } else {
+            channel = "需先登录 WebVPN"
+        }
         return "\(title) · \(CampusLocation.formattedSummary(profile.campuses)) · \(channel)"
     }
 
@@ -138,9 +149,9 @@ struct WorkbenchView: View {
             showCampusEntry = true
             return
         }
-        guard webVPNStore.isVisitorAuthenticated else {
-            campusEntryStore.setNotice("请先扫码登录访客微信会话", error: true)
-            showVisitorLogin = true
+        guard isCampusEntryAuthenticated else {
+            campusEntryStore.setNotice("请先登录校园 WebVPN", error: true)
+            showWebVPNLogin = true
             return
         }
         Task {

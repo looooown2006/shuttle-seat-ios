@@ -1131,4 +1131,79 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
         XCTAssertFalse(store.isError)
         XCTAssertTrue(store.statusMessage.isEmpty)
     }
+
+    @MainActor
+    func testCampusEntryStoreBootstrapsWebVPNCASLoginOnUnAuth() async {
+        let client = makeMockCampusClient()
+        let auth = MockWebVPNAuth()
+        auth.webVPNSession = WebVPNSession(cookieHeader: "wengine_vpn_ticketwebvpn_bucm_edu_cn=initial-ticket")
+        auth.visitorSession = nil
+
+        let store = CampusEntryStore(
+            authProvider: auth,
+            client: client,
+            vault: MockStoreVault(),
+            stateDirectory: tempDir,
+            registerBridge: false
+        )
+
+        var baseInfoCalls = 0
+        var casBootstrapHit = false
+
+        MockCampusURLProtocol.headersProvider = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/site/login/cas-login") {
+                return [
+                    "Location": "https://cas.bucm.edu.cn/cas/login?service=https%3A%2F%2Fworkflow.bucm.edu.cn%2Fsite%2Flogin%2Fcas-login"
+                ]
+            }
+            if path.contains("/cas/login") {
+                return [
+                    "Set-Cookie": "wengine_vpn_ticketwebvpn_bucm_edu_cn=bootstrapped-ticket; Path=/; Secure",
+                    "Location": "https://workflow.bucm.edu.cn/newservice/fe/site/m_portalHome"
+                ]
+            }
+            return [:]
+        }
+
+        MockCampusURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
+            if path.hasSuffix("/site/login/cas-login") {
+                casBootstrapHit = true
+                return (302, Data())
+            }
+            if path.contains("/cas/login") {
+                return (302, Data())
+            }
+            if path.hasSuffix("/newservice/fe/site/m_portalHome") {
+                return (200, Data("<html>ok</html>".utf8))
+            }
+            if path.hasSuffix("/newservice/site/user/baseinfo") {
+                baseInfoCalls += 1
+                if cookie.contains("bootstrapped-ticket") {
+                    return (200, self.jsonData([
+                        "e": "OK",
+                        "m": "",
+                        "d": [
+                            "name": "校内同学",
+                            "idcard": "110101200001011234",
+                            "mobile": "13800138000",
+                            "idcard_type": "身份证"
+                        ]
+                    ]))
+                }
+                return (200, self.jsonData(["e": "UN_AUTH", "m": "未认证！", "d": NSNull()]))
+            }
+            return (404, Data())
+        }
+
+        await store.syncProfileFromServer()
+
+        XCTAssertTrue(casBootstrapHit, "Expected WebVPN CAS SSO bootstrap to run on UN_AUTH")
+        XCTAssertEqual(baseInfoCalls, 2, "Expected initial UN_AUTH plus retried baseinfo")
+        XCTAssertFalse(store.isError)
+        XCTAssertEqual(store.defaultProfile?.name, "校内同学")
+        XCTAssertTrue(auth.webVPNSession?.cookieHeader.contains("bootstrapped-ticket") == true)
+    }
 }

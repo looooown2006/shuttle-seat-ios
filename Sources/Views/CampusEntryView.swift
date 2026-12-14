@@ -288,16 +288,16 @@ private struct CampusEntryQuickSubmitSection: View {
         Section("快速提交") {
             HStack(spacing: 8) {
                 CampusEntryAuthChip(
-                    title: "访客微信会话",
-                    statusText: isVisitorAuthenticated ? (nonEmpty(visitorDisplayName) ?? "已登录") : "去登录",
-                    isAuthenticated: isVisitorAuthenticated,
-                    action: onTapVisitorLogin
-                )
-                CampusEntryAuthChip(
-                    title: "WebVPN 会话",
-                    statusText: isWebVPNAuthenticated ? (nonEmpty(webVPNDisplayName) ?? "已登录") : "去登录",
+                    title: "校内 WebVPN",
+                    statusText: isWebVPNAuthenticated ? (nonEmpty(webVPNDisplayName) ?? "已就绪") : "去登录",
                     isAuthenticated: isWebVPNAuthenticated,
                     action: onTapWebVPNLogin
+                )
+                CampusEntryAuthChip(
+                    title: "访客备用会话",
+                    statusText: isVisitorAuthenticated ? (nonEmpty(visitorDisplayName) ?? "已登录") : "可选",
+                    isAuthenticated: isVisitorAuthenticated,
+                    action: onTapVisitorLogin
                 )
             }
             .listRowInsets(EdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14))
