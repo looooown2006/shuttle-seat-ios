@@ -56,6 +56,11 @@ final class LocalPaymentHandoffServer {
         waiters.forEach { $0.resume(throwing: GatewayError("本地支付交接服务已释放")) }
     }
 
+    @discardableResult
+    func warmUp() async throws -> UInt16 {
+        try await ensureListening()
+    }
+
     func issueURL(for handoff: PaymentHandoffData) async throws -> URL {
         guard Self.isSafeTrustedPaymentURL(handoff.paymentUrl) else {
             throw GatewayError("支付链接未通过域名校验")

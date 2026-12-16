@@ -66,6 +66,7 @@ enum AppTheme {
         case .paymentPending: return .success
         case .partialPaymentPending: return .warning
         case .failed: return .danger
+        case .cancelled: return .neutral
         case .resultUnknown: return .warning
         }
     }
@@ -75,6 +76,7 @@ enum AppTheme {
         case .preparing, .submitting: return .accent
         case .success: return .success
         case .failed: return .danger
+        case .cancelled: return .neutral
         case .unknown: return .warning
         }
     }

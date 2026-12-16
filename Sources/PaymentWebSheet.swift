@@ -59,6 +59,9 @@ struct PaymentWebSheet: View {
             .sheet(item: $shareItem) { item in
                 PaymentActivityShareSheet(items: [item.url])
             }
+            .task {
+                await store.ensureLocalHandoffReady()
+            }
         }
     }
 

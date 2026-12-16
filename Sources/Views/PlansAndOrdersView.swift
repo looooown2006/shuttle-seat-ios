@@ -17,6 +17,8 @@ struct PlansAndOrdersView: View {
     @State private var showClearHistoryConfirm = false
     @State private var missingPaymentMessage: String?
     @State private var localNotice: String = ""
+    @State private var pendingCancelOrder: (taskId: String, order: OrderRecord)?
+    @State private var cancellingOrderIds: Set<String> = []
 
     private var activePlans: [BookingPlan] {
         store.plans.filter { $0.status == .scheduled || $0.status == .running }
@@ -149,6 +151,27 @@ struct PlansAndOrdersView: View {
                 }
             } message: {
                 Text(missingPaymentMessage ?? "")
+            }
+            .alert(
+                "确认取消该订单？",
+                isPresented: Binding(
+                    get: { pendingCancelOrder != nil },
+                    set: { if !$0 { pendingCancelOrder = nil } }
+                )
+            ) {
+                Button("取消订单并释放座位", role: .destructive) {
+                    if let target = pendingCancelOrder {
+                        pendingCancelOrder = nil
+                        performCancelOrder(taskId: target.taskId, order: target.order)
+                    }
+                }
+                Button("返回", role: .cancel) {
+                    pendingCancelOrder = nil
+                }
+            } message: {
+                if let target = pendingCancelOrder {
+                    Text("将取消账号 \(target.order.slot.rawValue) 的 \(target.order.seat.label)（订单 \(target.order.orderId ?? "")），取消后座位会立即释放。")
+                }
             }
         }
     }
@@ -370,14 +393,18 @@ struct PlansAndOrdersView: View {
 
             ForEach(task.orders) { order in
                 Divider()
-                orderRow(order, paymentExpired: paymentExpired)
+                orderRow(order, taskId: task.id, paymentExpired: paymentExpired)
             }
         }
         .padding(.vertical, 4)
     }
 
     @ViewBuilder
-    private func orderRow(_ order: OrderRecord, paymentExpired: Bool) -> some View {
+    private func orderRow(_ order: OrderRecord, taskId: String, paymentExpired: Bool) -> some View {
+        let isCancelling = cancellingOrderIds.contains(order.id)
+        let canCancelOrder = order.status == .success
+            && !paymentExpired
+            && !(order.orderId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 10) {
                 SlotAvatar(slot: order.slot)
@@ -409,34 +436,81 @@ struct PlansAndOrdersView: View {
                     .foregroundStyle(AppTheme.danger)
             }
 
-            if order.status == .success && order.hasPayment {
+            if order.status == .success {
                 if paymentExpired {
-                    Text("已过发车时间，支付入口已关闭")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.top, 2)
-                } else {
-                    Button {
-                        if let handoff = store.paymentHandoff(for: order.id) {
-                            paymentSheetItem = PaymentSheetPayload(id: order.id, order: order, handoff: handoff)
-                        } else {
-                            let message = "未找到该订单的本地支付信息，请前往官方账号完成支付"
-                            store.setNotice(message, error: true)
-                            missingPaymentMessage = message
-                        }
-                    } label: {
-                        PrimaryActionButtonLabel(title: "去支付", icon: "creditcard.fill")
-                            .foregroundStyle(.white)
-                            .padding(.vertical, 6)
-                            .padding(.horizontal, 12)
-                            .background(
-                                AppTheme.wechatGreen,
-                                in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
-                            )
+                    if order.hasPayment {
+                        Text("已过发车时间，支付入口已关闭")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 2)
                     }
-                    .buttonStyle(.borderless)
+                } else if order.hasPayment || canCancelOrder {
+                    HStack(spacing: 10) {
+                        if order.hasPayment {
+                            Button {
+                                if let handoff = store.paymentHandoff(for: order.id) {
+                                    paymentSheetItem = PaymentSheetPayload(id: order.id, order: order, handoff: handoff)
+                                } else {
+                                    let message = "未找到该订单的本地支付信息，请前往官方账号完成支付"
+                                    store.setNotice(message, error: true)
+                                    missingPaymentMessage = message
+                                }
+                            } label: {
+                                PrimaryActionButtonLabel(title: "去支付", icon: "creditcard.fill")
+                                    .foregroundStyle(.white)
+                                    .padding(.vertical, 6)
+                                    .padding(.horizontal, 12)
+                                    .background(
+                                        AppTheme.wechatGreen,
+                                        in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
+                                    )
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(isCancelling)
+                        }
+
+                        if canCancelOrder {
+                            Button(role: .destructive) {
+                                pendingCancelOrder = (taskId: taskId, order: order)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if isCancelling {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    }
+                                    Text(isCancelling ? "取消中…" : "取消订单")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .foregroundStyle(AppTheme.danger)
+                                .padding(.vertical, 8)
+                                .padding(.horizontal, 12)
+                                .background(
+                                    AppTheme.danger.opacity(0.14),
+                                    in: RoundedRectangle(cornerRadius: AppTheme.controlRadius, style: .continuous)
+                                )
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(isCancelling)
+                        }
+                    }
                     .padding(.top, 2)
                 }
+            }
+        }
+    }
+
+    @MainActor
+    private func performCancelOrder(taskId: String, order: OrderRecord) {
+        guard !cancellingOrderIds.contains(order.id) else { return }
+        cancellingOrderIds.insert(order.id)
+        localNotice = ""
+        Task { @MainActor in
+            defer { cancellingOrderIds.remove(order.id) }
+            do {
+                try await store.cancelOrder(taskId: taskId, orderRecordId: order.id)
+                localNotice = "订单 \(order.orderId ?? "") 已取消，座位已释放"
+            } catch {
+                store.setNotice("取消订单失败：\(error.localizedDescription)", error: true)
             }
         }
     }

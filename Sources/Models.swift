@@ -196,6 +196,7 @@ enum TaskStatus: String, Codable {
     case paymentPending = "PAYMENT_PENDING"
     case partialPaymentPending = "PARTIAL_PAYMENT_PENDING"
     case failed = "FAILED"
+    case cancelled = "CANCELLED"
     case resultUnknown = "RESULT_UNKNOWN"
 
     var label: String {
@@ -204,6 +205,7 @@ enum TaskStatus: String, Codable {
         case .paymentPending: return "待付款"
         case .partialPaymentPending: return "部分成功·待付款"
         case .failed: return "失败"
+        case .cancelled: return "已取消"
         case .resultUnknown: return "结果未知"
         }
     }
@@ -214,6 +216,7 @@ enum OrderStatus: String, Codable {
     case submitting = "SUBMITTING"
     case success = "SUCCESS"
     case failed = "FAILED"
+    case cancelled = "CANCELLED"
     case unknown = "UNKNOWN"
 
     var label: String {
@@ -222,6 +225,7 @@ enum OrderStatus: String, Codable {
         case .submitting: return "提交中"
         case .success: return "预约成功"
         case .failed: return "失败"
+        case .cancelled: return "已取消"
         case .unknown: return "结果未知"
         }
     }

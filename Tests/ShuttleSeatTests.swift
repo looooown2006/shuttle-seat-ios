@@ -957,7 +957,7 @@ final class ShuttleSeatTests: XCTestCase {
         store.paymentRelayURL = ""
         await store.runServiceHealthCheck()
         XCTAssertEqual(store.serviceHealth.official, .warning("未登录"))
-        XCTAssertEqual(store.serviceHealth.relay, .warning("本机模式"))
+        XCTAssertEqual(store.serviceHealth.relay, .healthy("本机中转就绪"))
         XCTAssertNotNil(store.serviceHealth.checkedAt)
 
         MockURLProtocol.handler = { request in
@@ -1122,5 +1122,96 @@ final class ShuttleSeatTests: XCTestCase {
         XCTAssertEqual(task.orders[1].seat.seq, 1)
         XCTAssertEqual(task.orders[1].selectionReason, "手动选座：1座")
         XCTAssertTrue(store.statusMessage.contains("退阶"))
+    }
+
+    @MainActor
+    func testCancelOrderCallsOfficialGatewayAndUpdatesTaskState() async throws {
+        let (store, vault) = makeStore()
+        var cancelledIds: [String] = []
+        MockURLProtocol.handler = { request in
+            let service = self.queryParam(request, "service") ?? ""
+            switch service {
+            case "web.whimbrel.usns.user.info":
+                let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
+                let isA = cookie.contains("sid-A-cancel")
+                return (200, self.jsonData(["code": 0, "body": [
+                    "user_no": isA ? "U_CANCEL_A" : "U_CANCEL_B",
+                    "name": isA ? "张三" : "李四",
+                    "phone": isA ? "13800138001" : "13800138002"
+                ]]))
+            case "web.whimbrel.usns.reservation.vehicle.cancel":
+                if let id = self.queryParam(request, "reservation_id") {
+                    cancelledIds.append(id)
+                }
+                return (200, self.jsonData(["code": 0, "body": [:]]))
+            default:
+                return (200, self.jsonData(["code": 0, "body": [:]]))
+            }
+        }
+
+        let accA = try await store.saveLogin(slot: .A, session: OfficialSession(sid: "sid-A-cancel123", cookie: "sid=sid-A-cancel123"))
+        let accB = try await store.saveLogin(slot: .B, session: OfficialSession(sid: "sid-B-cancel123", cookie: "sid=sid-B-cancel123"))
+        let now = Date()
+        let seatA = SeatInfo(seq: 21, label: "21座", officialSeatDesc: "21座", available: true, row: 6, storySeq: 1, side: "left", isWindow: true, isAisle: false, nearDoor: false, nearEmergencyExit: false, selectionPreference: nil)
+        let seatB = SeatInfo(seq: 22, label: "22座", officialSeatDesc: "22座", available: true, row: 6, storySeq: 1, side: "right", isWindow: true, isAisle: false, nearDoor: false, nearEmergencyExit: false, selectionPreference: nil)
+        let orderA = OrderRecord(id: "ord-rec-a", accountId: accA.id, slot: .A, seat: seatA, selectionReason: "手动选座：21座", status: .success, orderId: "320901", fareFen: 500, hasPayment: true, paymentError: nil, error: nil, submittedAt: now, createdAt: now, updatedAt: now)
+        let orderB = OrderRecord(id: "ord-rec-b", accountId: accB.id, slot: .B, seat: seatB, selectionReason: "手动选座：22座", status: .success, orderId: "320902", fareFen: 500, hasPayment: true, paymentError: nil, error: nil, submittedAt: now, createdAt: now, updatedAt: now)
+        try vault.save(PaymentHandoffData(paymentUrl: "https://pay.bucm.edu.cn/PayPreService/showselect", formData: GatewayFormFields(partnerid: "P", jsonData: "J", sign: "S")), key: "payment:\(orderA.id)")
+        try vault.save(PaymentHandoffData(paymentUrl: "https://pay.bucm.edu.cn/PayPreService/showselect", formData: GatewayFormFields(partnerid: "P", jsonData: "J", sign: "S")), key: "payment:\(orderB.id)")
+
+        let task = BookingTask(
+            id: "task-cancel-dual",
+            planId: "plan-cancel-dual",
+            routeLabel: "测试班次",
+            date: "2099-12-31",
+            depart: "21:00:00",
+            mode: .dual,
+            status: .paymentPending,
+            orders: [orderA, orderB],
+            error: nil,
+            preflightStartedAt: now,
+            officialOpenObservedAt: now,
+            seatRequestStartedAt: now,
+            createdAt: now,
+            updatedAt: now
+        )
+        store.tasks = [task]
+        XCTAssertEqual(store.tasks[0].activePayableOrderCount(), 2)
+
+        try await store.cancelOrder(taskId: task.id, orderRecordId: orderA.id)
+        XCTAssertEqual(cancelledIds, ["320901"])
+        XCTAssertEqual(store.tasks[0].orders[0].status, .cancelled)
+        XCTAssertFalse(store.tasks[0].orders[0].hasPayment)
+        XCTAssertNil(store.paymentHandoff(for: orderA.id))
+        XCTAssertEqual(store.tasks[0].status, .partialPaymentPending)
+        XCTAssertEqual(store.tasks[0].activePayableOrderCount(), 1)
+
+        try await store.cancelOrder(taskId: task.id, orderRecordId: orderB.id)
+        XCTAssertEqual(cancelledIds, ["320901", "320902"])
+        XCTAssertEqual(store.tasks[0].orders[1].status, .cancelled)
+        XCTAssertEqual(store.tasks[0].status, .cancelled)
+        XCTAssertEqual(store.tasks[0].activePayableOrderCount(), 0)
+        XCTAssertTrue(store.hasClearableHistory)
+    }
+
+    @MainActor
+    func testAutoHandoffFallsBackToLocalPhoneRelayWhenRemoteUnreachable() async throws {
+        let (store, _) = makeStore()
+        defer {
+            store.paymentRelayURL = ""
+            store.paymentRelaySecret = ""
+        }
+        store.paymentRelayURL = "https://unreachable.example.test"
+        store.paymentRelaySecret = "secret"
+        MockURLProtocol.handler = { _ in throw URLError(.timedOut) }
+
+        let handoff = PaymentHandoffData(
+            paymentUrl: "https://pay.bucm.edu.cn/PayPreService/showselect",
+            formData: GatewayFormFields(partnerid: "P", jsonData: "J", sign: "S")
+        )
+        let result = try await store.issueWeChatHandoffURL(for: handoff, channel: .auto)
+        XCTAssertFalse(result.isPublic)
+        XCTAssertEqual(result.url.host, "127.0.0.1")
+        XCTAssertTrue(result.url.path.hasPrefix("/pay/"))
     }
 }

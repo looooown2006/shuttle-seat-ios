@@ -664,6 +664,19 @@ final class OfficialClient {
         return BookingResult(orderId: orderId, paymentHandoff: handoff, paymentError: paymentError, fareFen: prepared.fareFen)
     }
 
+    func cancelReservation(session auth: OfficialSession, reservationId: String) async throws {
+        let trimmed = reservationId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw GatewayError("缺少官方订单号，无法取消预约")
+        }
+        _ = try await gateway(
+            session: auth,
+            service: "web.whimbrel.usns.reservation.vehicle.cancel",
+            params: ["reservation_id": trimmed],
+            mutating: true
+        )
+    }
+
     private func parseRoute(_ item: [String: Any], date: String, start: String, depart: String, roadSite: String) -> RouteShift? {
         guard let shiftId = stringValue(item["shift_id"]),
               let vehicleId = stringValue(item["vehicle_id"]),

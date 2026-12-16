@@ -252,7 +252,12 @@ final class BookingStore: ObservableObject {
 
     private func probeRelayService(relayURL: String) async -> ServiceHealthSnapshot.ProbeState {
         if relayURL.isEmpty {
-            return .warning("本机模式")
+            do {
+                _ = try await handoffServer.warmUp()
+                return .healthy("本机中转就绪")
+            } catch {
+                return .warning("本机模式")
+            }
         }
         let start = Date()
         do {
@@ -307,7 +312,7 @@ final class BookingStore: ObservableObject {
             return false
         }
         switch task.status {
-        case .failed:
+        case .failed, .cancelled:
             return !task.orders.contains { $0.status == .success }
         case .paymentPending, .partialPaymentPending:
             return task.isPaymentExpired()
@@ -465,6 +470,63 @@ final class BookingStore: ObservableObject {
         }
     }
 
+    func cancelOrder(taskId: String, orderRecordId: String) async throws {
+        guard let taskIdx = tasks.firstIndex(where: { $0.id == taskId }),
+              let orderIdx = tasks[taskIdx].orders.firstIndex(where: { $0.id == orderRecordId }) else {
+            throw GatewayError("未找到对应订单记录")
+        }
+        let order = tasks[taskIdx].orders[orderIdx]
+        guard order.status == .success else {
+            throw GatewayError("当前订单状态不可取消")
+        }
+        guard let reservationId = order.orderId?.trimmingCharacters(in: .whitespacesAndNewlines), !reservationId.isEmpty else {
+            throw GatewayError("该订单缺少官方订单号，无法取消")
+        }
+        let sessionAccountId: String
+        if accounts.contains(where: { $0.id == order.accountId }) {
+            sessionAccountId = order.accountId
+        } else if let slotAccount = account(for: order.slot) {
+            sessionAccountId = slotAccount.id
+        } else {
+            throw GatewayError("账号 \(order.slot.rawValue) 未登录，请先登录后再取消订单")
+        }
+        guard let session = session(forAccountId: sessionAccountId) else {
+            throw GatewayError("账号 \(order.slot.rawValue) 登录凭证已失效，请重新登录后再取消订单")
+        }
+
+        try await client.cancelReservation(session: session, reservationId: reservationId)
+
+        guard let liveTaskIdx = tasks.firstIndex(where: { $0.id == taskId }),
+              let liveOrderIdx = tasks[liveTaskIdx].orders.firstIndex(where: { $0.id == orderRecordId }) else {
+            return
+        }
+        let now = Date()
+        tasks[liveTaskIdx].orders[liveOrderIdx].status = .cancelled
+        tasks[liveTaskIdx].orders[liveOrderIdx].hasPayment = false
+        tasks[liveTaskIdx].orders[liveOrderIdx].paymentError = nil
+        tasks[liveTaskIdx].orders[liveOrderIdx].error = nil
+        tasks[liveTaskIdx].orders[liveOrderIdx].updatedAt = now
+        keychain.delete(key: "payment:\(orderRecordId)")
+
+        let orders = tasks[liveTaskIdx].orders
+        let hasUnknown = orders.contains { $0.status == .unknown }
+        let successCount = orders.filter { $0.status == .success }.count
+        let cancelledCount = orders.filter { $0.status == .cancelled }.count
+        if hasUnknown {
+            tasks[liveTaskIdx].status = .resultUnknown
+        } else if successCount > 0 {
+            tasks[liveTaskIdx].status = successCount == orders.count ? .paymentPending : .partialPaymentPending
+        } else if cancelledCount > 0 {
+            tasks[liveTaskIdx].status = .cancelled
+        } else {
+            tasks[liveTaskIdx].status = .failed
+        }
+        tasks[liveTaskIdx].updatedAt = now
+        if saveState() {
+            setNotice("订单 \(reservationId) 已取消，座位已释放")
+        }
+    }
+
     func acknowledgeUnknownTask(_ taskId: String) {
         guard let idx = tasks.firstIndex(where: {
             $0.id == taskId && ($0.status == .resultUnknown || $0.orders.contains { $0.status == .unknown })
@@ -530,6 +592,16 @@ final class BookingStore: ObservableObject {
         }
     }
 
+    func ensureLocalHandoffReady() async {
+        do {
+            _ = try await handoffServer.warmUp()
+            handoffKeepAliveUntil = Date().addingTimeInterval(10 * 60)
+            updateIdleTimer()
+        } catch {
+            // Best-effort pre-warm; issueWeChatHandoffURL will retry and surface errors if needed.
+        }
+    }
+
     func issueWeChatHandoffURL(
         for handoff: PaymentHandoffData,
         channel: PaymentHandoffChannel = .auto
@@ -549,8 +621,9 @@ final class BookingStore: ObservableObject {
             return (url, true)
         case .auto:
             if !relay.isEmpty {
-                let url = try await client.createRemoteHandoffURL(relayBaseURL: relay, secret: paymentRelaySecret, handoff: handoff)
-                return (url, true)
+                if let url = try? await client.createRemoteHandoffURL(relayBaseURL: relay, secret: paymentRelaySecret, handoff: handoff) {
+                    return (url, true)
+                }
             }
             let url = try await handoffServer.issueURL(for: handoff)
             handoffKeepAliveUntil = Date().addingTimeInterval(10 * 60)
