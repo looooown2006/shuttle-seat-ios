@@ -306,9 +306,9 @@ final class OfficialClient {
         } catch {
             let nsError = error as NSError
             if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorTimedOut {
-                throw GatewayError("公网支付中转连接超时，可先改用本机链接给自己付款")
+                throw GatewayError("公网支付中转连接超时，可先改用本机链接给自己付款", retryable: true)
             }
-            throw GatewayError("连接支付中转服务失败：\(error.localizedDescription)")
+            throw GatewayError("连接支付中转服务失败：\(error.localizedDescription)", retryable: true)
         }
         guard let http = response as? HTTPURLResponse else {
             throw GatewayError("支付中转服务响应无效")

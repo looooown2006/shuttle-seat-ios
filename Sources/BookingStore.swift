@@ -621,8 +621,11 @@ final class BookingStore: ObservableObject {
             return (url, true)
         case .auto:
             if !relay.isEmpty {
-                if let url = try? await client.createRemoteHandoffURL(relayBaseURL: relay, secret: paymentRelaySecret, handoff: handoff) {
+                do {
+                    let url = try await client.createRemoteHandoffURL(relayBaseURL: relay, secret: paymentRelaySecret, handoff: handoff)
                     return (url, true)
+                } catch let err as GatewayError where err.retryable {
+                    // Remote relay unreachable (e.g., PC powered off): fall back to built-in phone relay.
                 }
             }
             let url = try await handoffServer.issueURL(for: handoff)
