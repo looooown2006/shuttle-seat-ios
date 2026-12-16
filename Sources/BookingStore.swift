@@ -490,7 +490,7 @@ final class BookingStore: ObservableObject {
         } else {
             throw GatewayError("账号 \(order.slot.rawValue) 未登录，请先登录后再取消订单")
         }
-        guard let session = session(forAccountId: sessionAccountId) else {
+        guard let session = session(for: sessionAccountId) else {
             throw GatewayError("账号 \(order.slot.rawValue) 登录凭证已失效，请重新登录后再取消订单")
         }
 
