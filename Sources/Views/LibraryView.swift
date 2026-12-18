@@ -1895,26 +1895,32 @@ private struct LibraryCompanionManagerCard: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(member.trueName)
                                     .font(.subheadline.weight(.semibold))
-                                Text(member.logonName)
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.secondary)
+                                if member.logonName != member.trueName {
+                                    Text(member.logonName)
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                } else if let pid = member.pid, !pid.isEmpty, pid != member.trueName {
+                                    Text(pid)
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                             Spacer(minLength: 0)
                             Button {
                                 onAddCompanion(member)
                             } label: {
-                                Text(saved ? "已添加" : "+ 加为常用")
+                                Text(member.isDisabled ? "不可用" : (saved ? "已添加" : "+ 加为常用"))
                                     .font(.caption.weight(.semibold))
-                                    .foregroundStyle(saved ? Color.secondary : AppTheme.accent)
+                                    .foregroundStyle((saved || member.isDisabled) ? Color.secondary : AppTheme.accent)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 5)
                                     .background(
-                                        saved ? Color.secondary.opacity(0.12) : AppTheme.accent.opacity(0.16),
+                                        (saved || member.isDisabled) ? Color.secondary.opacity(0.12) : AppTheme.accent.opacity(0.16),
                                         in: Capsule()
                                     )
                             }
                             .buttonStyle(.plain)
-                            .disabled(saved)
+                            .disabled(saved || member.isDisabled)
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)

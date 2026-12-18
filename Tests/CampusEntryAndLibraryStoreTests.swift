@@ -1206,4 +1206,38 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
         XCTAssertEqual(store.defaultProfile?.name, "校内同学")
         XCTAssertTrue(auth.webVPNSession?.cookieHeader.contains("bootstrapped-ticket") == true)
     }
+
+    func testLibrarySearchMembersParsesOfficialPayloadWithoutTrueNameAndNullData() async throws {
+        let client = LibraryClient(session: makeMockSession())
+
+        MockCampusURLProtocol.headersProvider = nil
+        MockCampusURLProtocol.handler = { request in
+            XCTAssertTrue(request.url?.path.contains("/ic-web/account/getMembers") == true)
+            let query = request.url?.query ?? ""
+            if query.contains("key=empty") {
+                return (200, self.jsonData(["code": 0, "message": "ok", "data": NSNull()]))
+            }
+            return (200, self.jsonData([
+                "code": 0,
+                "message": "ok",
+                "data": [
+                    ["accNo": 3001, "logonName": "2024001(张三)", "localstatus": 1, "status": 1],
+                    ["accNo": "3002", "logonName": "2024002", "localstatus": 2, "status": 1]
+                ]
+            ]))
+        }
+
+        let members = try await client.searchMembers(keyword: "2024", cookieHeader: "wengine_vpn_ticketwebvpn_bucm_edu_cn=t", token: "tok")
+        XCTAssertEqual(members.count, 2)
+        XCTAssertEqual(members[0].accNo, 3001)
+        XCTAssertEqual(members[0].logonName, "2024001(张三)")
+        XCTAssertEqual(members[0].trueName, "2024001(张三)")
+        XCTAssertFalse(members[0].isDisabled)
+        XCTAssertEqual(members[1].accNo, 3002)
+        XCTAssertEqual(members[1].trueName, "2024002")
+        XCTAssertTrue(members[1].isDisabled)
+
+        let empty = try await client.searchMembers(keyword: "empty", cookieHeader: "wengine_vpn_ticketwebvpn_bucm_edu_cn=t", token: "tok")
+        XCTAssertTrue(empty.isEmpty)
+    }
 }

@@ -205,6 +205,70 @@ struct LibraryMemberCandidate: Codable, Identifiable, Equatable {
     var pid: String?
     var logonName: String
     var trueName: String
+    var isDisabled: Bool
+
+    init(accNo: Int, pid: String? = nil, logonName: String, trueName: String, isDisabled: Bool = false) {
+        self.accNo = accNo
+        self.pid = pid
+        self.logonName = logonName
+        self.trueName = trueName
+        self.isDisabled = isDisabled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case accNo, pid, logonName, trueName, name, userName, localstatus, status, isDisabled
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let intAcc = try? container.decode(Int.self, forKey: .accNo) {
+            accNo = intAcc
+        } else if let strAcc = try? container.decode(String.self, forKey: .accNo),
+                  let parsed = Int(strAcc.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            accNo = parsed
+        } else {
+            throw DecodingError.dataCorruptedError(forKey: .accNo, in: container, debugDescription: "Missing or invalid accNo")
+        }
+
+        if let strPid = try? container.decodeIfPresent(String.self, forKey: .pid) {
+            let trimmed = strPid.trimmingCharacters(in: .whitespacesAndNewlines)
+            pid = trimmed.isEmpty ? nil : trimmed
+        } else if let intPid = try? container.decodeIfPresent(Int.self, forKey: .pid) {
+            pid = String(intPid)
+        } else {
+            pid = nil
+        }
+
+        let rawLogon = (try? container.decodeIfPresent(String.self, forKey: .logonName))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedLogon = (rawLogon?.isEmpty == false ? rawLogon : nil) ?? pid ?? String(accNo)
+        logonName = resolvedLogon
+
+        let rawTrueName = (try? container.decodeIfPresent(String.self, forKey: .trueName))
+            ?? (try? container.decodeIfPresent(String.self, forKey: .name))
+            ?? (try? container.decodeIfPresent(String.self, forKey: .userName))
+        let trimmedTrueName = rawTrueName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        trueName = (trimmedTrueName?.isEmpty == false ? trimmedTrueName : nil) ?? resolvedLogon
+
+        if let flag = try? container.decodeIfPresent(Bool.self, forKey: .isDisabled) {
+            isDisabled = flag
+        } else {
+            let localStatus = (try? container.decodeIfPresent(Int.self, forKey: .localstatus))
+                ?? (try? container.decodeIfPresent(String.self, forKey: .localstatus)).flatMap(Int.init)
+            let accountStatus = (try? container.decodeIfPresent(Int.self, forKey: .status))
+                ?? (try? container.decodeIfPresent(String.self, forKey: .status)).flatMap(Int.init)
+            isDisabled = (localStatus == 2 || accountStatus == 2)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(accNo, forKey: .accNo)
+        try container.encodeIfPresent(pid, forKey: .pid)
+        try container.encode(logonName, forKey: .logonName)
+        try container.encode(trueName, forKey: .trueName)
+        try container.encode(isDisabled, forKey: .isDisabled)
+    }
 }
 
 struct LibraryCompanion: Codable, Identifiable, Equatable {

@@ -306,7 +306,8 @@ final class LibraryClient {
             URLQueryItem(name: "page", value: "1"),
             URLQueryItem(name: "pageNum", value: "10")
         ], cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
-        return try decode(list(object["data"]))
+        guard let data = object["data"], !(data is NSNull) else { return [] }
+        return try decode(list(data))
     }
 
     func fetchPublicKey(cookieHeader: String, token: String, viaWebVPN: Bool = true) async throws -> (key: LibraryPublicKey, serverDate: Date?) {
