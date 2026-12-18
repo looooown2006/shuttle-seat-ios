@@ -1208,7 +1208,9 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
     }
 
     func testLibrarySearchMembersParsesOfficialPayloadWithoutTrueNameAndNullData() async throws {
-        let client = LibraryClient(session: makeMockSession())
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockCampusURLProtocol.self]
+        let client = LibraryClient(session: URLSession(configuration: config))
 
         MockCampusURLProtocol.headersProvider = nil
         MockCampusURLProtocol.handler = { request in
