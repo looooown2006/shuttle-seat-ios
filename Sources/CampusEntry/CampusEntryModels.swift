@@ -289,7 +289,7 @@ struct CampusEntryBaseInfo {
 struct CampusEntryFormOption: Codable, Equatable {
     private var fields: [String: CampusEntryJSONValue]
 
-    var _id: String { fields["_id"]?.stringValue ?? "" }
+    var _id: String { fields["_id"]?.stringValue ?? fields["id"]?.stringValue ?? "" }
     var name: String { fields["name"]?.stringValue ?? fields["label"]?.stringValue ?? "" }
     var value: String { fields["value"]?.stringValue ?? "" }
 
@@ -304,7 +304,9 @@ struct CampusEntryFormOption: Codable, Equatable {
     init(json: [String: Any]) throws {
         let data = try JSONSerialization.data(withJSONObject: json)
         fields = try JSONDecoder().decode([String: CampusEntryJSONValue].self, from: data)
-        guard !_id.isEmpty, !value.isEmpty else { throw CampusEntryError.invalidResponse }
+        guard !_id.isEmpty, !value.isEmpty else {
+            throw CampusEntryError.invalidResponse(detail: "表单选项格式无效")
+        }
     }
 
     init(from decoder: Decoder) throws {
@@ -319,7 +321,7 @@ struct CampusEntryFormOption: Codable, Equatable {
     func selectedJSON() throws -> [String: Any] {
         let data = try JSONEncoder().encode(fields)
         guard var json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw CampusEntryError.invalidResponse
+            throw CampusEntryError.invalidResponse(detail: "表单选项序列化失败")
         }
         json["imgSrc"] = ""
         json["disabled"] = false
@@ -399,7 +401,7 @@ enum VisitorQRPollResult: Equatable {
 enum CampusEntryError: Error, LocalizedError, Equatable {
     case authenticationRequired
     case transport
-    case invalidResponse
+    case invalidResponse(detail: String? = nil)
     case applicationUnavailable(detail: String? = nil)
     case invalidProfile
     case invalidDateRange
@@ -409,7 +411,12 @@ enum CampusEntryError: Error, LocalizedError, Equatable {
         switch self {
         case .authenticationRequired: return "访客登录已失效，请重新扫码登录。"
         case .transport: return "入校平台连接失败，请检查网络。"
-        case .invalidResponse: return "入校平台响应异常，请稍后重试。"
+        case .invalidResponse(let detail):
+            let trimmed = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !trimmed.isEmpty {
+                return "入校平台响应异常（\(trimmed)），请稍后重试。"
+            }
+            return "入校平台响应异常，请稍后重试。"
         case .applicationUnavailable(let detail):
             let trimmed = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !trimmed.isEmpty {

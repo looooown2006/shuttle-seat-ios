@@ -1242,4 +1242,100 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
         let empty = try await client.searchMembers(keyword: "empty", cookieHeader: "wengine_vpn_ticketwebvpn_bucm_edu_cn=t", token: "tok")
         XCTAssertTrue(empty.isEmpty)
     }
+
+    func testCampusEntryToleratesVariantPayloadsAndNullSessionLists() async throws {
+        let client = makeMockCampusClient()
+        MockCampusURLProtocol.headersProvider = nil
+        MockCampusURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            if path.contains("get-start-department") {
+                return (200, self.jsonData(["e": "OK", "d": ["list": [["depart_id": "42", "depart_name": "信息中心"]]]]))
+            }
+            if path.contains("start-data") {
+                return (200, self.jsonData([
+                    "e": "OK",
+                    "d": [
+                        "forms": [[
+                            "id": "260",
+                            "config": [
+                                "plugins": [
+                                    "Radio_10": [
+                                        "options": [
+                                            ["id": "g-1", "name": "男", "value": "1"],
+                                            ["name": "坏选项"]
+                                        ]
+                                    ],
+                                    "Checkbox_15": [
+                                        "options": [
+                                            ["_id": "c-1", "name": "和平街", "value": "2"]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ]],
+                        "form_data": ["260": ["User_5": "张三", "User_46": "身份证", "User_7": "110101200001011234", "User_12": "13800138000"]]
+                    ]
+                ]))
+            }
+            if path.contains("session/list") {
+                return (200, self.jsonData(["e": "OK", "d": NSNull()]))
+            }
+            if path.contains("officeFlow/myLaunch") {
+                return (200, self.jsonData(["e": "OK", "d": ["list": NSNull()]]))
+            }
+            if path.contains("app-check") {
+                return (200, self.jsonData(["e": "OK", "d": ["is_apply": true]]))
+            }
+            if path.contains("app/save") {
+                return (200, self.jsonData(["e": "OK", "d": ["sess_id": "sess-999"]]))
+            }
+            if path.contains("app/start") {
+                return (200, self.jsonData(["e": "OK", "d": [:]]))
+            }
+            return (404, Data())
+        }
+
+        let startData = try await client.fetchStartData(route: .direct, cookieHeader: "eai-sess=test")
+        XCTAssertEqual(startData.departmentId, 42)
+        XCTAssertEqual(startData.departmentName, "信息中心")
+        XCTAssertEqual(startData.genderOptions.count, 1)
+        XCTAssertEqual(startData.genderOptions[0]._id, "g-1")
+        XCTAssertEqual(startData.campusOptions.count, 1)
+
+        let sessions = try await client.fetchCampusEntrySessions(route: .direct, cookieHeader: "eai-sess=test")
+        XCTAssertTrue(sessions.isEmpty)
+        let launches = try await client.fetchMyLaunches(route: .direct, cookieHeader: "eai-sess=test")
+        XCTAssertTrue(launches.isEmpty)
+
+        let profile = CampusEntryProfile(
+            id: "p1", label: "本人", name: "张三", idCardType: "身份证",
+            idCard: "110101200001011234", mobile: "13800138000", genderValue: "1",
+            campus: .hepingjie, reason: "办事"
+        )
+        let sessId = try await client.submitApplication(
+            profile: profile, campus: .hepingjie, route: .direct, cookieHeader: "eai-sess=test"
+        )
+        XCTAssertEqual(sessId, "sess-999")
+    }
+
+    func testCampusEntryInvalidResponseIncludesDiagnosticDetail() async {
+        let client = makeMockCampusClient()
+        MockCampusURLProtocol.headersProvider = nil
+        MockCampusURLProtocol.handler = { _ in
+            return (200, Data("<html><body>error</body></html>".utf8))
+        }
+        do {
+            _ = try await client.fetchStartDepartment(route: .direct, cookieHeader: "eai-sess=test")
+            XCTFail("Expected invalidResponse")
+        } catch let error as CampusEntryError {
+            guard case .invalidResponse(let detail) = error else {
+                XCTFail("Expected invalidResponse, got \(error)")
+                return
+            }
+            XCTAssertTrue(detail?.contains("get-start-department") == true)
+            XCTAssertTrue(error.localizedDescription.contains("get-start-department"))
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
 }

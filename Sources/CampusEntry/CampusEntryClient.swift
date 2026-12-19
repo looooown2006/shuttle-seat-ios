@@ -76,7 +76,9 @@ final class CampusEntryClient {
         configuration.protocolClasses = session.configuration.protocolClasses
         configuration.httpShouldSetCookies = true
         // Every ephemeral configuration owns a separate memory-only cookie store.
-        guard let cookies = configuration.httpCookieStorage else { throw CampusEntryError.invalidResponse }
+        guard let cookies = configuration.httpCookieStorage else {
+            throw CampusEntryError.invalidResponse(detail: "扫码会话初始化失败")
+        }
         if route == .webVPN {
             let header = WebVPNClient.normalizeCookieHeader(webVPNCookie ?? "")
             guard !header.isEmpty else { throw CampusEntryError.authenticationRequired }
@@ -109,7 +111,7 @@ final class CampusEntryClient {
                   let id = Self.string(data["session_id"]), !id.isEmpty,
                   let qrString = Self.string(data["url"]),
                   let qrURL = URL(string: qrString), ["https", "http"].contains(qrURL.scheme?.lowercased() ?? ""),
-                  qrURL.host != nil else { throw CampusEntryError.invalidResponse }
+                  qrURL.host != nil else { throw CampusEntryError.invalidResponse(detail: "pc-login") }
             let time = Self.string(data["time"]).flatMap(Double.init) ?? 180
             let expiresAt: Date
             if time > 0 && time <= 3600 {
@@ -160,7 +162,9 @@ final class CampusEntryClient {
             )
             guard isActive(login) else { return .expired }
             guard let payload = object["d"] as? [String: Any],
-                  let status = Self.integer(payload["status"]) else { throw CampusEntryError.invalidResponse }
+                  let status = Self.integer(payload["status"]) else {
+                throw CampusEntryError.invalidResponse(detail: "pc-auth-status")
+            }
             if status == -1 || (payload["expired"] as? Bool) == true {
                 cancelVisitorQRLogin(sessionId: sessionId)
                 return .expired
@@ -242,11 +246,23 @@ final class CampusEntryClient {
             query: [URLQueryItem(name: "app_id", value: "177")],
             refererPath: Self.matterRefererPath
         )
-        let payload = (object["d"] as? [String: Any]) ?? (object["d"] as? [[String: Any]])?.first
-        guard let department = payload, let id = Self.integer(department["id"] ?? department["department_id"]) else {
-            throw CampusEntryError.invalidResponse
+        let container = Self.container(object["d"])
+        let dict = container as? [String: Any]
+        let list = (container as? [[String: Any]])
+            ?? (dict?["list"] as? [[String: Any]])
+            ?? (dict?["data"] as? [[String: Any]])
+            ?? (dict?["rows"] as? [[String: Any]])
+        let department = (dict?["department"] as? [String: Any])
+            ?? list?.first
+            ?? dict
+        guard let department = department,
+              let id = Self.integer(
+                department["id"] ?? department["department_id"] ?? department["depart_id"] ?? department["dept_id"]
+              ) else {
+            throw CampusEntryError.invalidResponse(detail: "部门信息缺少编号")
         }
-        return (id, Self.string(department["name"] ?? department["department_name"]) ?? "")
+        let name = Self.string(department["name"] ?? department["department_name"] ?? department["depart_name"]) ?? ""
+        return (id, name)
     }
 
     func fetchStartData(route: CampusEntryRoute, cookieHeader: String) async throws -> CampusEntryStartData {
@@ -256,7 +272,9 @@ final class CampusEntryClient {
             query: [URLQueryItem(name: "app_id", value: "177"), URLQueryItem(name: "department_id", value: String(department.id))],
             refererPath: Self.matterRefererPath
         )
-        guard let payload = Self.container(object["d"]) else { throw CampusEntryError.invalidResponse }
+        guard let payload = Self.container(object["d"]) else {
+            throw CampusEntryError.invalidResponse(detail: "start-data")
+        }
         let payloadDict = payload as? [String: Any] ?? [:]
         // Strip form_auth before generic fallback lookups so permission codes ("sn"/"qy") never shadow real values or options.
         let sanitizedPayload: Any = {
@@ -348,7 +366,9 @@ final class CampusEntryClient {
             "RepeatTable_22": [Any]()
         ]
         let data = try JSONSerialization.data(withJSONObject: [startData.formId: fields], options: [.sortedKeys])
-        guard let json = String(data: data, encoding: .utf8) else { throw CampusEntryError.invalidResponse }
+        guard let json = String(data: data, encoding: .utf8) else {
+            throw CampusEntryError.invalidResponse(detail: "表单序列化失败")
+        }
         return json
     }
 
@@ -393,8 +413,8 @@ final class CampusEntryClient {
             fields: [("app_id", "177"), ("department_id", String(startData.departmentId)), ("form_data", formData), ("load_id[]", "0")],
             refererPath: Self.matterRefererPath
         )
-        guard let payload = saved["d"] as? [String: Any], let sessId = Self.string(payload["id"]), !sessId.isEmpty else {
-            throw CampusEntryError.invalidResponse
+        guard let sessId = Self.extractSessionId(from: saved["d"]), !sessId.isEmpty else {
+            throw CampusEntryError.invalidResponse(detail: "保存申请未返回编号")
         }
         do {
             _ = try await requestJSON(
@@ -419,14 +439,24 @@ final class CampusEntryClient {
             query: [URLQueryItem(name: "app_id", value: "177"), URLQueryItem(name: "status", value: "0")],
             refererPath: Self.matterRefererPath
         )
-        let payload = object["d"] as? [String: Any]
-        guard let rows = (payload?["list"] as? [[String: Any]]) ?? (object["d"] as? [[String: Any]]) else {
-            throw CampusEntryError.invalidResponse
+        if object["d"] == nil || object["d"] is NSNull {
+            return []
         }
-        return try rows.map { row in
+        let container = Self.container(object["d"])
+        let payload = container as? [String: Any]
+        let rows: [[String: Any]]
+        if let list = (payload?["list"] as? [[String: Any]]) ?? (container as? [[String: Any]]) {
+            rows = list
+        } else if let payload,
+                  payload["list"] == nil || payload["list"] is NSNull {
+            return []
+        } else {
+            throw CampusEntryError.invalidResponse(detail: "session/list")
+        }
+        return rows.compactMap { row in
             let app = row["app"] as? [String: Any] ?? [:]
             let appNameObj = app["name"] as? [String: Any]
-            guard let id = Self.integer(row["id"]) else { throw CampusEntryError.invalidResponse }
+            guard let id = Self.integer(row["id"]) else { return nil }
             let appId = Self.integer(row["appId"] ?? row["app_id"] ?? app["id"]) ?? 177
             let appName = Self.string(appNameObj?["zh"] ?? app["name"] ?? row["appName"] ?? row["app_name"]) ?? "来访人员自助预约入校申请"
             let currNodes = Self.string(row["curr_nodes"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -441,16 +471,30 @@ final class CampusEntryClient {
 
     func fetchMyLaunches(route: CampusEntryRoute, cookieHeader: String) async throws -> [WorkflowLaunchSummary] {
         let object = try await requestJSON(path: "/newservice/site/officeFlow/myLaunch", route: route, cookieHeader: cookieHeader)
-        let payload = object["d"] as? [String: Any]
-        guard let rows = (object["d"] as? [[String: Any]]) ?? (payload?["list"] as? [[String: Any]])
-            ?? (payload?["data"] as? [[String: Any]]) ?? (payload?["rows"] as? [[String: Any]]) else {
-            throw CampusEntryError.invalidResponse
+        if object["d"] == nil || object["d"] is NSNull {
+            return []
         }
-        return try rows.map { row in
+        let container = Self.container(object["d"])
+        let payload = container as? [String: Any]
+        let rows: [[String: Any]]
+        if let list = (container as? [[String: Any]])
+            ?? (payload?["list"] as? [[String: Any]])
+            ?? (payload?["data"] as? [[String: Any]])
+            ?? (payload?["rows"] as? [[String: Any]]) {
+            rows = list
+        } else if let payload,
+                  payload["list"] == nil || payload["list"] is NSNull,
+                  payload["data"] == nil || payload["data"] is NSNull,
+                  payload["rows"] == nil || payload["rows"] is NSNull {
+            return []
+        } else {
+            throw CampusEntryError.invalidResponse(detail: "myLaunch")
+        }
+        return rows.compactMap { row in
             let app = row["app"] as? [String: Any] ?? [:]
             guard let id = Self.integer(row["id"]),
                   let appId = Self.integer(row["appId"] ?? row["app_id"] ?? app["id"]) else {
-                throw CampusEntryError.invalidResponse
+                return nil
             }
             return WorkflowLaunchSummary(
                 id: id, appId: appId, appName: Self.string(row["appName"] ?? row["app_name"] ?? app["name"]) ?? "",
@@ -471,7 +515,9 @@ final class CampusEntryClient {
         components?.queryItems = [
             URLQueryItem(name: "redirect_url", value: "https://workflow.bucm.edu.cn/newservice/fe/site/m_portalHome")
         ]
-        guard var currentURL = components?.url else { throw CampusEntryError.invalidResponse }
+        guard var currentURL = components?.url else {
+            throw CampusEntryError.invalidResponse(detail: "cas-login")
+        }
 
         let cookieHost = viaWebVPN ? "webvpn.bucm.edu.cn" : WebVPNTargetHost.workflow.rawValue
         var currentCookie = normalized
@@ -500,7 +546,7 @@ final class CampusEntryClient {
             }
 
             guard let response = urlResponse as? HTTPURLResponse else {
-                throw CampusEntryError.invalidResponse
+                throw CampusEntryError.invalidResponse(detail: "cas-login")
             }
 
             if let responseURL = response.url, responseURL.host?.lowercased() == cookieHost {
@@ -577,7 +623,9 @@ final class CampusEntryClient {
         let base = Self.baseURL(route)
         var components = URLComponents(url: base.appendingPathComponent(String(path.drop(while: { $0 == "/" }))), resolvingAgainstBaseURL: false)
         if !query.isEmpty { components?.queryItems = query }
-        guard let url = components?.url else { throw CampusEntryError.invalidResponse }
+        guard let url = components?.url else {
+            throw CampusEntryError.invalidResponse(detail: Self.endpointLabel(path))
+        }
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = 20
@@ -608,7 +656,9 @@ final class CampusEntryClient {
         } catch {
             throw CampusEntryError.transport
         }
-        guard let response = result.1 as? HTTPURLResponse else { throw CampusEntryError.invalidResponse }
+        guard let response = result.1 as? HTTPURLResponse else {
+            throw CampusEntryError.invalidResponse(detail: Self.endpointLabel(path))
+        }
         if response.statusCode == 401 || response.statusCode == 403 { throw CampusEntryError.authenticationRequired }
         if let finalURL = response.url,
            finalURL.host != base.host || finalURL.path.lowercased().contains("/login") || finalURL.path.contains("/cas/") {
@@ -619,7 +669,9 @@ final class CampusEntryClient {
            location.lowercased().contains("login") || location.contains("/cas/") {
             throw CampusEntryError.authenticationRequired
         }
-        guard (200..<300).contains(response.statusCode) else { throw CampusEntryError.invalidResponse }
+        guard (200..<300).contains(response.statusCode) else {
+            throw CampusEntryError.invalidResponse(detail: "\(Self.endpointLabel(path)) HTTP \(response.statusCode)")
+        }
         return result.0
     }
 
@@ -633,8 +685,25 @@ final class CampusEntryClient {
             path: path, route: route, cookieHeader: cookieHeader, query: query,
             fields: fields, refererPath: refererPath, using: transport
         )
-        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let error = Self.string(object["e"]) else { throw CampusEntryError.invalidResponse }
+        let label = Self.endpointLabel(path)
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            let snippet = String(decoding: data.prefix(80), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if snippet.lowercased().contains("<html") || snippet.lowercased().contains("<!doctype") {
+                throw CampusEntryError.invalidResponse(detail: "\(label) 返回网页")
+            }
+            throw CampusEntryError.invalidResponse(detail: "\(label) 非 JSON")
+        }
+        guard let error = Self.string(object["e"]) else {
+            if let altCode = Self.string(object["code"] ?? object["errno"] ?? object["status"])?.uppercased(),
+               Self.authErrorCodes.contains(altCode) {
+                throw CampusEntryError.authenticationRequired
+            }
+            let summary = Self.extractErrorDetail(from: object)
+            if !summary.isEmpty {
+                throw CampusEntryError.invalidResponse(detail: "\(label)：\(summary)")
+            }
+            throw CampusEntryError.invalidResponse(detail: "\(label) 缺少状态码")
+        }
         if error != "OK" {
             let code = error.uppercased()
             if Self.authErrorCodes.contains(code) {
@@ -689,7 +758,9 @@ final class CampusEntryClient {
     }
 
     private static func parseBaseInfo(_ value: Any?) throws -> CampusEntryBaseInfo {
-        guard let payload = value as? [String: Any] else { throw CampusEntryError.invalidResponse }
+        guard let payload = container(value) as? [String: Any] else {
+            throw CampusEntryError.invalidResponse(detail: "baseinfo")
+        }
         let user = payload["user"] as? [String: Any] ?? payload
         return CampusEntryBaseInfo(
             name: string(user["name"] ?? user["realname"] ?? user["User_5"]) ?? "",
@@ -741,14 +812,40 @@ final class CampusEntryClient {
         return string(object["value"] ?? object["defaultValue"] ?? object["default_value"]) ?? ""
     }
 
+    private static func endpointLabel(_ path: String) -> String {
+        let last = path.split(separator: "/").last.map(String.init) ?? path
+        return last.isEmpty ? "接口" : last
+    }
+
+    private static func extractSessionId(from raw: Any?) -> String? {
+        if let text = string(raw)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+            return text
+        }
+        guard let payload = container(raw) as? [String: Any] else { return nil }
+        for candidate in [payload["id"], payload["sess_id"], payload["session_id"], payload["sessionId"]] {
+            if let text = string(candidate)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                return text
+            }
+        }
+        if let nested = payload["session"] as? [String: Any] {
+            for candidate in [nested["id"], nested["sess_id"], nested["session_id"], nested["sessionId"]] {
+                if let text = string(candidate)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                    return text
+                }
+            }
+        }
+        return nil
+    }
+
     private static func options(_ key: String, in payload: Any, fallback: [CampusEntryFormOption]) throws -> [CampusEntryFormOption] {
         guard let field = find(key, in: payload) else { return fallback }
         let object = container(field) as? [String: Any] ?? [:]
         let values = (container(field) as? [[String: Any]])
-            ?? (find("options", in: object) as? [[String: Any]])
-            ?? (find("items", in: object) as? [[String: Any]])
+            ?? (container(find("options", in: object)) as? [[String: Any]])
+            ?? (container(find("items", in: object)) as? [[String: Any]])
         guard let values = values, !values.isEmpty else { return fallback }
-        return try values.map { try CampusEntryFormOption(json: $0) }
+        let parsed = values.compactMap { try? CampusEntryFormOption(json: $0) }
+        return parsed.isEmpty ? fallback : parsed
     }
 
     private func locked<T>(_ action: () -> T) -> T {
