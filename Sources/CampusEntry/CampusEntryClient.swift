@@ -762,11 +762,13 @@ final class CampusEntryClient {
             throw CampusEntryError.invalidResponse(detail: "baseinfo")
         }
         let user = payload["user"] as? [String: Any] ?? payload
+        let isOutschool = string(user["identity_type"])?.lowercased() == "outschool"
+        let idCardFallback = isOutschool ? (user["number"] ?? user["username"]) : nil
         return CampusEntryBaseInfo(
             name: string(user["name"] ?? user["realname"] ?? user["User_5"]) ?? "",
-            idCardType: string(user["id_card_type"] ?? user["idCardType"] ?? user["User_46"]) ?? "",
-            idCard: string(user["id_card"] ?? user["idCard"] ?? user["User_7"]) ?? "",
-            mobile: string(user["mobile"] ?? user["phone"] ?? user["User_12"]) ?? ""
+            idCardType: string(user["id_card_type"] ?? user["idCardType"] ?? user["idcard_type"] ?? user["User_46"]) ?? "",
+            idCard: string(user["id_card"] ?? user["idCard"] ?? user["idcard"] ?? user["User_7"] ?? idCardFallback) ?? "",
+            mobile: string(user["mobile"] ?? user["users__mobile"] ?? user["phone"] ?? user["User_12"]) ?? ""
         )
     }
 

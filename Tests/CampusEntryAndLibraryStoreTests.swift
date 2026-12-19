@@ -1338,4 +1338,27 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
             XCTFail("Unexpected error: \(error)")
         }
     }
+
+    func testCampusEntryFetchBaseInfoParsesOutschoolHARFields() async throws {
+        let client = makeMockCampusClient()
+        MockCampusURLProtocol.headersProvider = nil
+        MockCampusURLProtocol.handler = { _ in
+            return (200, self.jsonData([
+                "e": "OK",
+                "m": "",
+                "d": [
+                    "uid": 142257,
+                    "name": "测试访客",
+                    "number": "110101200001011234",
+                    "username": "110101200001011234",
+                    "users__mobile": "13800138000",
+                    "identity_type": "outschool"
+                ]
+            ]))
+        }
+        let info = try await client.fetchBaseInfo(route: .direct, cookieHeader: "eai-sess=test")
+        XCTAssertEqual(info.name, "测试访客")
+        XCTAssertEqual(info.idCard, "110101200001011234")
+        XCTAssertEqual(info.mobile, "13800138000")
+    }
 }
