@@ -64,7 +64,7 @@ struct SettingsView: View {
                 backgroundKeepAliveSection
                 paymentRelaySection
                 defaultPreferencesSection
-                lanLogSection
+                SettingsLANLogSection()
             }
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("设置")
@@ -532,10 +532,6 @@ private struct SettingsWebVPNSection: View {
             }
             .padding(.vertical, 2)
         }
-    }
-
-    private var lanLogSection: some View {
-        SettingsLANLogSection()
     }
 
     private func nonEmpty(_ text: String?) -> String? {
