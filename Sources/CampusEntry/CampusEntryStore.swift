@@ -312,13 +312,16 @@ final class CampusEntryStore: ObservableObject {
         let webVPN = authProvider.webVPNSession
         var attempts: [(route: CampusEntryRoute, cookie: String)] = []
         if let webVPN = webVPN {
-            let combined = visitor.map { "\($0.cookieHeader); \(webVPN.cookieHeader)" } ?? webVPN.cookieHeader
-            let cookie = WebVPNClient.normalizeCookieHeader(combined)
-            attempts.append((.webVPN, cookie))
+            let cookie = WebVPNClient.normalizeCookieHeader(webVPN.cookieHeader)
+            if !cookie.isEmpty {
+                attempts.append((.webVPN, cookie))
+            }
         }
         if let visitor = visitor, !visitor.viaWebVPN {
             let cookie = WebVPNClient.normalizeCookieHeader(visitor.cookieHeader)
-            attempts.append((.direct, cookie))
+            if !cookie.isEmpty {
+                attempts.append((.direct, cookie))
+            }
         }
         return attempts
     }
@@ -333,6 +336,7 @@ final class CampusEntryStore: ObservableObject {
                 return try await operation(attempt.route, attempt.cookie)
             } catch let error as CampusEntryError {
                 if attempt.route == .webVPN, error == .authenticationRequired {
+                    _ = await authProvider.refreshWebVPNSessionIfNeeded()
                     let pureWebVPNCookie = WebVPNClient.normalizeCookieHeader(
                         authProvider.webVPNSession?.cookieHeader ?? ""
                     )
@@ -415,6 +419,9 @@ final class CampusEntryStore: ObservableObject {
                 default:
                     break
                 }
+            }
+            if hasWebVPNSession && hasVisitorSession && error == .authenticationRequired {
+                return "WebVPN 与访客会话均已失效或未生效，请重新登录 WebVPN 或访客扫码。"
             }
             if hasWebVPNSession && !hasVisitorSession && error == .authenticationRequired {
                 return "WebVPN 校内认证未生效或已过期，请重新登录 WebVPN（或改用访客微信会话）。"

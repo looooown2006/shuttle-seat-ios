@@ -140,26 +140,8 @@ private enum WeChatQuickJump {
 // MARK: - WebVPN Login Sheet
 
 struct WebVPNLoginSheet: View {
-    private enum LoginMode: String, CaseIterable, Identifiable {
-        case web
-        case qr
-
-        var id: String { rawValue }
-
-        var title: String {
-            switch self {
-            case .web: return "学号密码"
-            case .qr: return "扫码登录"
-            }
-        }
-    }
-
-    private static let webVPNLoginURL = URL(string: "https://webvpn.bucm.edu.cn/login")!
-
     @EnvironmentObject private var webVPNStore: WebVPNStore
     @Environment(\.dismiss) private var dismiss
-
-    @State private var mode: LoginMode = .web
 
     // QR Login State
     @State private var qrSession: QRSession?
@@ -170,36 +152,9 @@ struct WebVPNLoginSheet: View {
     @State private var startQRTask: Task<Void, Never>?
     @State private var feedbackTask: Task<Void, Never>?
 
-    // Web Login State
-    @State private var webReloadSeq = 0
-    @State private var webManualExtractSeq = 0
-    @State private var isWebLoading = true
-    @State private var webProgress: Double = 0
-    @State private var webError: String?
-    @State private var isSavingWebSession = false
-    @State private var pendingAutoCookieHeader: String?
-    @State private var saveWebTask: Task<Void, Never>?
-    @State private var saveWebTaskToken = 0
-
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                Picker("登录方式", selection: $mode) {
-                    ForEach(LoginMode.allCases) { item in
-                        Text(item.title).tag(item)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal)
-                .padding(.top, 10)
-                .padding(.bottom, 8)
-
-                if mode == .qr {
-                    qrModeContent
-                } else {
-                    webModeContent
-                }
-            }
+            qrModeContent
             .navigationTitle("登录 WebVPN")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -207,79 +162,23 @@ struct WebVPNLoginSheet: View {
                     Button("关闭") { dismiss() }
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    if mode == .qr {
-                        Button("刷新") {
-                            startWebVPNQR()
-                        }
-                        .disabled(isStartingQR)
-                    } else {
-                        Button("刷新") {
-                            webError = nil
-                            isWebLoading = true
-                            webProgress = 0
-                            webReloadSeq += 1
-                        }
-                        .disabled(isSavingWebSession)
+                    Button("刷新") {
+                        startWebVPNQR()
                     }
-                }
-                if mode == .web {
-                    ToolbarItem(placement: .bottomBar) {
-                        HStack {
-                            Spacer()
-                            Button {
-                                webError = nil
-                                webManualExtractSeq += 1
-                            } label: {
-                                HStack(spacing: 6) {
-                                    if isSavingWebSession {
-                                        ProgressView()
-                                            .controlSize(.small)
-                                    } else {
-                                        Image(systemName: "checkmark.shield.fill")
-                                    }
-                                    Text("我已登录，读取会话")
-                                        .font(.subheadline.weight(.semibold))
-                                }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(AppTheme.accent)
-                            .disabled(isSavingWebSession)
-                            Spacer()
-                        }
-                    }
+                    .disabled(isStartingQR)
                 }
             }
             .onAppear {
-                if mode == .qr && qrSession == nil && !isStartingQR {
+                if qrSession == nil && !isStartingQR {
                     startWebVPNQR()
                 }
             }
-            .onChange(of: mode) { newMode in
-                if newMode == .qr {
-                    saveWebTask?.cancel()
-                    saveWebTask = nil
-                    isSavingWebSession = false
-                    pendingAutoCookieHeader = nil
-                    if qrSession == nil && !isStartingQR {
-                        startWebVPNQR()
-                    }
-                } else {
-                    cancelActiveQRSession()
-                    pendingAutoCookieHeader = nil
-                    webError = nil
-                    isWebLoading = true
-                    webProgress = 0
-                }
-            }
             .task(id: qrSession?.id) {
-                guard let session = qrSession, mode == .qr else { return }
+                guard let session = qrSession else { return }
                 await pollWebVPNQR(session: session)
             }
             .onDisappear {
                 cancelActiveQRSession()
-                saveWebTask?.cancel()
-                saveWebTask = nil
-                pendingAutoCookieHeader = nil
                 feedbackTask?.cancel()
                 feedbackTask = nil
             }
@@ -318,37 +217,6 @@ struct WebVPNLoginSheet: View {
         }
     }
 
-    private var webModeContent: some View {
-        WebLoginContainerView(
-            tip: "在页面中完成 WebVPN 登录，成功后自动保存会话",
-            errorMessage: webError,
-            isLoading: isWebLoading,
-            progress: webProgress,
-            isSaving: isSavingWebSession,
-            onRetry: {
-                webError = nil
-                isWebLoading = true
-                webProgress = 0
-                webReloadSeq += 1
-            }
-        ) {
-            IsolatedPortalWebView(
-                initialURL: Self.webVPNLoginURL,
-                seedCookies: [],
-                cookieDomain: "webvpn.bucm.edu.cn",
-                reloadSeq: webReloadSeq,
-                manualExtractSeq: webManualExtractSeq,
-                isAuthenticatedURL: { WebVPNClient.isAuthenticatedWebVPNURL($0) },
-                onLoadingChanged: { isWebLoading = $0 },
-                onProgressChanged: { webProgress = $0 },
-                onLoadError: { webError = $0 },
-                onCookiesExtracted: { cookieHeader, isManual in
-                    handleWebVPNCookies(cookieHeader, isManual: isManual)
-                }
-            )
-        }
-    }
-
     private func startWebVPNQR() {
         cancelActiveQRSession()
         isStartingQR = true
@@ -359,7 +227,7 @@ struct WebVPNLoginSheet: View {
         startQRTask = Task { @MainActor in
             do {
                 let session = try await client.startQRLogin()
-                if Task.isCancelled || mode != .qr {
+                if Task.isCancelled {
                     client.cancelQRLogin(sessionId: session.id)
                     return
                 }
@@ -441,83 +309,6 @@ struct WebVPNLoginSheet: View {
         }
         qrSession = nil
         isStartingQR = false
-    }
-
-    private func handleWebVPNCookies(_ cookieHeader: String, isManual: Bool) {
-        let normalized = WebVPNClient.normalizeCookieHeader(cookieHeader)
-        guard !normalized.isEmpty else {
-            if isManual {
-                webError = "暂未检测到登录会话，请先完成登录"
-            }
-            return
-        }
-        if isSavingWebSession {
-            if isManual {
-                saveWebTask?.cancel()
-                pendingAutoCookieHeader = nil
-            } else {
-                pendingAutoCookieHeader = normalized
-                return
-            }
-        }
-
-        isSavingWebSession = true
-        webError = nil
-        let client = webVPNStore.client
-
-        saveWebTask?.cancel()
-        saveWebTaskToken += 1
-        let taskToken = saveWebTaskToken
-        saveWebTask = Task { @MainActor in
-            var didDismiss = false
-            defer {
-                if self.saveWebTaskToken == taskToken {
-                    isSavingWebSession = false
-                    if !didDismiss, !Task.isCancelled, let queued = pendingAutoCookieHeader {
-                        pendingAutoCookieHeader = nil
-                        if queued != normalized {
-                            handleWebVPNCookies(queued, isManual: false)
-                        }
-                    }
-                }
-            }
-            do {
-                let info = try await client.fetchUserInfo(cookieHeader: normalized)
-                if Task.isCancelled { return }
-                let session = WebVPNSession(
-                    cookieHeader: normalized,
-                    username: info.username,
-                    savedAt: Date(),
-                    lastRefreshedAt: Date()
-                )
-                webVPNStore.saveWebVPNSession(session)
-                didDismiss = true
-                dismiss()
-            } catch WebVPNError.loginExpired {
-                if Task.isCancelled { return }
-                if isManual {
-                    webError = "尚未检测到有效登录，请先在页面中完成登录"
-                }
-            } catch {
-                if Task.isCancelled { return }
-                let probe = await client.probeSession(WebVPNSession(cookieHeader: normalized))
-                if Task.isCancelled { return }
-                switch probe {
-                case .valid(let validSession):
-                    webVPNStore.saveWebVPNSession(validSession)
-                    didDismiss = true
-                    dismiss()
-                case .expired:
-                    if isManual {
-                        webError = "登录会话无效或已过期，请重新登录"
-                    }
-                case .networkError(let message):
-                    if isManual {
-                        webError = message
-                    }
-                }
-            }
-        }
     }
 
     private func openInWeChat(link: String) {

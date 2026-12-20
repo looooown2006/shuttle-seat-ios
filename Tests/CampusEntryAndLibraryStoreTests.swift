@@ -489,7 +489,7 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
         XCTAssertFalse(LibraryError.authRequired.isRetryableSeatConflict)
         XCTAssertFalse(LibraryError.tokenExpired.isRetryableSeatConflict)
         XCTAssertFalse(LibraryError.network("连接超时").isRetryableSeatConflict)
-        XCTAssertFalse(LibraryError.invalidResponse.isRetryableSeatConflict)
+        XCTAssertFalse(LibraryError.invalidResponse().isRetryableSeatConflict)
     }
 
     // MARK: - 4. LibraryStore Persistence & Scheduling
@@ -1360,5 +1360,11 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
         XCTAssertEqual(info.name, "测试访客")
         XCTAssertEqual(info.idCard, "110101200001011234")
         XCTAssertEqual(info.mobile, "13800138000")
+    }
+
+    func testLibraryInvalidResponseIncludesDiagnosticDetail() {
+        let error = LibraryError.invalidResponse(detail: "reserve 缺少 code")
+        XCTAssertEqual(error.localizedDescription, "图书馆响应格式无效（reserve 缺少 code）")
+        XCTAssertEqual(LibraryError.invalidResponse().localizedDescription, "图书馆响应格式无效")
     }
 }

@@ -305,7 +305,9 @@ final class LibraryStore: ObservableObject {
     func setNotice(_ text: String, error: Bool = false) { statusMessage = text; isError = error }
 
     private func newPlan(kind: LibraryPlanKind, targetDate: String, startTime: String, endTime: String, roomId: Int, roomName: String, labName: String, candidateSeats: [LibrarySeatCandidate], allowSameRoomFallback: Bool, memo: String) throws -> LibraryPlan {
-        guard let opening = LibraryOpeningRule.openingDate(forTargetDate: targetDate) else { throw LibraryError.invalidResponse }
+        guard let opening = LibraryOpeningRule.openingDate(forTargetDate: targetDate) else {
+            throw LibraryError.invalidResponse(detail: "开放时间解析失败")
+        }
         return LibraryPlan(id: UUID().uuidString, kind: kind, targetDate: targetDate, startTime: startTime, endTime: endTime, roomId: roomId, roomName: roomName, labName: labName, studyKindId: nil, candidateSeats: candidateSeats, memberAccNos: [], memberNames: [], theme: "", memo: memo, allowSameRoomFallback: allowSameRoomFallback, plannedOpeningAt: opening, status: .scheduled, statusMessage: "等待开放", createdAt: Date())
     }
 

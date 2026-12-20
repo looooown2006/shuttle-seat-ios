@@ -6,7 +6,7 @@ enum LibraryError: Error, LocalizedError {
     case apiError(code: Int, message: String)
     case seatUnavailable(String)
     case network(String)
-    case invalidResponse
+    case invalidResponse(detail: String? = nil)
     case cryptoFailed(String)
 
     var errorDescription: String? {
@@ -15,7 +15,12 @@ enum LibraryError: Error, LocalizedError {
         case .tokenExpired: return "图书馆登录凭据已过期"
         case .apiError(_, let message), .seatUnavailable(let message),
              .network(let message), .cryptoFailed(let message): return message
-        case .invalidResponse: return "图书馆响应格式无效"
+        case .invalidResponse(let detail):
+            let trimmed = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !trimmed.isEmpty {
+                return "图书馆响应格式无效（\(trimmed)）"
+            }
+            return "图书馆响应格式无效"
         }
     }
 
@@ -138,7 +143,7 @@ final class LibraryClient {
             }
 
             guard let response = urlResponse as? HTTPURLResponse else {
-                throw LibraryError.invalidResponse
+                throw LibraryError.invalidResponse(detail: "SSO 响应异常")
             }
 
             if let responseURL = response.url, responseURL.host?.lowercased() == cookieHost {
@@ -227,12 +232,14 @@ final class LibraryClient {
             URLQueryItem(name: "resvDates", value: LibraryOpeningRule.compactDateString(from: date)),
             URLQueryItem(name: "sysKind", value: "8")
         ], cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
-        let values = try list(object["data"]).map { value -> [String: Any] in
-            guard var seat = value as? [String: Any] else { throw LibraryError.invalidResponse }
-            seat["resvInfo"] = try slots(seat["resvInfo"])
+        let values = try list(object["data"], context: "reserve(seat)").map { value -> [String: Any] in
+            guard var seat = value as? [String: Any] else {
+                throw LibraryError.invalidResponse(detail: "座位条目格式无效")
+            }
+            seat["resvInfo"] = try slots(seat["resvInfo"], context: "seat.resvInfo")
             return seat
         }
-        return try decode(values)
+        return try decode(values, context: "seats")
     }
 
     func fetchStudyRooms(kindId: Int, date: String, cookieHeader: String, token: String, viaWebVPN: Bool = true) async throws -> [LibraryStudyRoom] {
@@ -243,12 +250,14 @@ final class LibraryClient {
             URLQueryItem(name: "pageSize", value: "20"),
             URLQueryItem(name: "kindIds", value: String(kindId))
         ], cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
-        let values = try list(object["data"]).map { value -> [String: Any] in
-            guard var room = value as? [String: Any] else { throw LibraryError.invalidResponse }
-            room["resvInfo"] = try slots(room["resvInfo"])
+        let values = try list(object["data"], context: "reserve(studyRoom)").map { value -> [String: Any] in
+            guard var room = value as? [String: Any] else {
+                throw LibraryError.invalidResponse(detail: "研讨间条目格式无效")
+            }
+            room["resvInfo"] = try slots(room["resvInfo"], context: "studyRoom.resvInfo")
             return room
         }
-        return try decode(values)
+        return try decode(values, context: "studyRooms")
     }
 
     func fetchFloorplanPath(roomId: Int, cookieHeader: String, token: String, viaWebVPN: Bool = true) async throws -> String? {
@@ -258,9 +267,13 @@ final class LibraryClient {
             URLQueryItem(name: "sysKind", value: "16")
         ], cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
         if object["data"] == nil || object["data"] is NSNull { return nil }
-        guard let data = object["data"] as? [String: Any] else { throw LibraryError.invalidResponse }
+        guard let data = object["data"] as? [String: Any] else {
+            throw LibraryError.invalidResponse(detail: "sysInfo.data")
+        }
         guard let content = data["content"], !(content is NSNull) else { return nil }
-        guard let path = content as? String else { throw LibraryError.invalidResponse }
+        guard let path = content as? String else {
+            throw LibraryError.invalidResponse(detail: "sysInfo.content")
+        }
         return path.isEmpty ? nil : path
     }
 
@@ -275,7 +288,7 @@ final class LibraryClient {
             return cached
         }
         guard let path = try await fetchFloorplanPath(roomId: roomId, cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN) else {
-            throw LibraryError.invalidResponse
+            throw LibraryError.invalidResponse(detail: "平面图路径为空")
         }
         let data = try await downloadImage(path: path, cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
         floorplans.setObject(data as NSData, forKey: cacheKey, cost: data.count)
@@ -295,7 +308,9 @@ final class LibraryClient {
             value = entry["picPath"] ?? entry["picture"] ?? entry["path"] ?? entry["url"] ?? entry["content"]
         }
         guard let value = value, !(value is NSNull) else { return nil }
-        guard let path = value as? String else { throw LibraryError.invalidResponse }
+        guard let path = value as? String else {
+            throw LibraryError.invalidResponse(detail: "pad/picture")
+        }
         if path.isEmpty { return nil }
         return try await downloadImage(path: path, cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
     }
@@ -412,10 +427,10 @@ final class LibraryClient {
     ) async throws -> ([String: Any], HTTPURLResponse) {
         let baseURL = WebVPNURLRewriter.targetBaseURL(for: .library, viaWebVPN: viaWebVPN)
         guard var components = URLComponents(url: baseURL.appendingPathComponent("ic-web/" + path), resolvingAgainstBaseURL: false) else {
-            throw LibraryError.invalidResponse
+            throw LibraryError.invalidResponse(detail: path)
         }
         if !query.isEmpty { components.queryItems = query }
-        guard let url = components.url else { throw LibraryError.invalidResponse }
+        guard let url = components.url else { throw LibraryError.invalidResponse(detail: path) }
         var request = makeRequest(url, cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
         if let body = body {
             request.httpMethod = "POST"
@@ -423,8 +438,12 @@ final class LibraryClient {
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
         let (data, response) = try await perform(request)
-        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let code = Self.integer(object["code"]) else { throw LibraryError.invalidResponse }
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw LibraryError.invalidResponse(detail: "\(path) 非 JSON")
+        }
+        guard let code = Self.integer(object["code"]) else {
+            throw LibraryError.invalidResponse(detail: "\(path) 缺少 code")
+        }
         let message = (object["message"] as? String) ?? (object["msg"] as? String) ?? ""
         if code == 30001 || code == 30002 || message.contains("未登录") || message.contains("未登陆") {
             throw LibraryError.authRequired
@@ -461,7 +480,9 @@ final class LibraryClient {
             // Transport descriptions can contain URLs or credentials.
             throw LibraryError.network("图书馆网络请求失败，请稍后重试")
         }
-        guard let response = result as? HTTPURLResponse else { throw LibraryError.invalidResponse }
+        guard let response = result as? HTTPURLResponse else {
+            throw LibraryError.invalidResponse(detail: "非 HTTP 响应")
+        }
         let location = response.value(forHTTPHeaderField: "Location") ?? ""
         let destination = URL(string: location, relativeTo: response.url)?.absoluteURL
         if response.statusCode == 401 || response.statusCode == 403 ||
@@ -492,29 +513,35 @@ final class LibraryClient {
 
     private func downloadImage(path: String, cookieHeader: String, token: String, viaWebVPN: Bool) async throws -> Data {
         let baseURL = WebVPNURLRewriter.targetBaseURL(for: .library, viaWebVPN: viaWebVPN)
-        guard let decoded = path.removingPercentEncoding else { throw LibraryError.invalidResponse }
+        guard let decoded = path.removingPercentEncoding else {
+            throw LibraryError.invalidResponse(detail: "图片路径编码")
+        }
         var relative = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
         while relative.hasPrefix("/") { relative.removeFirst() }
         if relative.hasPrefix("ic-web/") { relative.removeFirst("ic-web/".count) }
         let parts = relative.split(separator: "/", omittingEmptySubsequences: false)
         guard !relative.isEmpty, !relative.contains(":"), !relative.contains("\\"),
-              !parts.contains(".."), !parts.contains(".") else { throw LibraryError.invalidResponse }
+              !parts.contains(".."), !parts.contains(".") else {
+            throw LibraryError.invalidResponse(detail: "图片路径无效")
+        }
         // Encode each segment once so existing escapes and spaces both resolve correctly.
         var allowed = CharacterSet.urlPathAllowed
         allowed.remove(charactersIn: "/%?#")
         let encoded = try parts.map { part -> String in
             guard let value = String(part).addingPercentEncoding(withAllowedCharacters: allowed) else {
-                throw LibraryError.invalidResponse
+                throw LibraryError.invalidResponse(detail: "图片路径转义")
             }
             return value
         }.joined(separator: "/")
         guard let url = URL(string: "ic-web/" + encoded, relativeTo: baseURL)?.absoluteURL else {
-            throw LibraryError.invalidResponse
+            throw LibraryError.invalidResponse(detail: "图片地址无效")
         }
         var request = makeRequest(url, cookieHeader: cookieHeader, token: token, viaWebVPN: viaWebVPN)
         request.setValue("image/*", forHTTPHeaderField: "Accept")
         let (data, _) = try await perform(request)
-        guard Self.isImage(data) else { throw LibraryError.invalidResponse }
+        guard Self.isImage(data) else {
+            throw LibraryError.invalidResponse(detail: "图片内容无效")
+        }
         return data
     }
 
@@ -527,30 +554,37 @@ final class LibraryClient {
         return bytes.count == 12 && bytes.starts(with: Array("RIFF".utf8)) && Array(bytes[8..<12]) == Array("WEBP".utf8)
     }
 
-    private func decode<T: Decodable>(_ value: Any?) throws -> T {
-        guard let value = value, !(value is NSNull) else { throw LibraryError.invalidResponse }
+    private func decode<T: Decodable>(_ value: Any?, context: String = "") throws -> T {
+        let prefix = context.isEmpty ? "" : "\(context)："
+        guard let value = value, !(value is NSNull) else {
+            throw LibraryError.invalidResponse(detail: "\(prefix)data 为空")
+        }
         do {
             let data = try JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed])
             return try JSONDecoder().decode(T.self, from: data)
         } catch {
-            throw LibraryError.invalidResponse
+            throw LibraryError.invalidResponse(detail: "\(prefix)字段不匹配")
         }
     }
 
-    private func list(_ value: Any?) throws -> [Any] {
+    private func list(_ value: Any?, context: String = "") throws -> [Any] {
+        if value == nil || value is NSNull { return [] }
         if let values = value as? [Any] { return values }
         if let object = value as? [String: Any] {
             for key in ["records", "rows", "list", "data"] {
                 if let values = object[key] as? [Any] { return values }
             }
         }
-        throw LibraryError.invalidResponse
+        let label = context.isEmpty ? "列表" : context
+        throw LibraryError.invalidResponse(detail: "\(label)非数组")
     }
 
-    private func slots(_ value: Any?) throws -> [[String: Any]] {
+    private func slots(_ value: Any?, context: String = "") throws -> [[String: Any]] {
         if value == nil || value is NSNull { return [] }
-        return try list(value).enumerated().map { index, value in
-            guard var slot = value as? [String: Any] else { throw LibraryError.invalidResponse }
+        return try list(value, context: context).enumerated().map { index, value in
+            guard var slot = value as? [String: Any] else {
+                throw LibraryError.invalidResponse(detail: "\(context)条目异常")
+            }
             if slot["id"] == nil || slot["id"] is NSNull {
                 slot["id"] = (slot["uuid"] as? String) ?? Self.integer(slot["resvId"]).map { String($0) } ?? String(index)
             } else if let number = slot["id"] as? NSNumber {
@@ -571,7 +605,8 @@ final class LibraryClient {
 
     private static func integer(_ value: Any?) -> Int? {
         if let value = value as? Int { return value }
-        if let value = value as? String { return Int(value) }
+        if let value = value as? NSNumber { return value.intValue }
+        if let value = value as? String { return Int(value.trimmingCharacters(in: .whitespacesAndNewlines)) }
         return nil
     }
 }
