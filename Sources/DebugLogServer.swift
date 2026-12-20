@@ -40,7 +40,7 @@ final class DebugLogStore: ObservableObject {
     @Published var isEnabled: Bool {
         didSet {
             lock.lock()
-            _isEnabled = isEnabled
+            enabledMirror = isEnabled
             lock.unlock()
             UserDefaults.standard.set(isEnabled, forKey: Self.enabledKey)
             if isEnabled {
@@ -53,7 +53,7 @@ final class DebugLogStore: ObservableObject {
     }
 
     private let lock = NSLock()
-    private var _isEnabled: Bool
+    private var enabledMirror: Bool
     private var entries: [DebugLogEntry] = []
     private var nextId = 1
 
@@ -62,13 +62,13 @@ final class DebugLogStore: ObservableObject {
             UserDefaults.standard.set(true, forKey: Self.enabledKey)
         }
         let initial = UserDefaults.standard.bool(forKey: Self.enabledKey)
-        self._isEnabled = initial
+        self.enabledMirror = initial
         self.isEnabled = initial
     }
 
     func append(level: String, module: String, message: String) {
         lock.lock()
-        guard _isEnabled else {
+        guard enabledMirror else {
             lock.unlock()
             return
         }
