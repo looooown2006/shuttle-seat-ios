@@ -523,6 +523,7 @@ final class CampusEntryClient {
         var currentCookie = normalized
         var previousReferer = base.absoluteString
 
+        var completedSSO = false
         for _ in 0..<8 {
             try Task.checkCancellation()
             var request = URLRequest(url: currentURL)
@@ -560,6 +561,14 @@ final class CampusEntryClient {
             }
 
             guard (300..<400).contains(response.statusCode) else {
+                guard (200..<300).contains(response.statusCode) else {
+                    throw CampusEntryError.authenticationRequired
+                }
+                let finalPath = (response.url ?? currentURL).path.lowercased()
+                if finalPath.contains("/login") || finalPath.contains("/cas/") {
+                    throw CampusEntryError.authenticationRequired
+                }
+                completedSSO = true
                 break
             }
             guard let location = response.value(forHTTPHeaderField: "Location")?
@@ -572,6 +581,9 @@ final class CampusEntryClient {
             currentURL = nextURL
         }
 
+        guard completedSSO else {
+            throw CampusEntryError.authenticationRequired
+        }
         return currentCookie.isEmpty ? normalized : currentCookie
     }
 

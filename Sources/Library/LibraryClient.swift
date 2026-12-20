@@ -305,7 +305,10 @@ final class LibraryClient {
         var value = object["data"]
         if let entries = value as? [Any] { value = entries.first }
         if let entry = value as? [String: Any] {
-            value = entry["picPath"] ?? entry["picture"] ?? entry["path"] ?? entry["url"] ?? entry["content"]
+            value = ["picPath", "picture", "path", "url", "content"].compactMap { key in
+                let raw = entry[key]
+                return (raw == nil || raw is NSNull) ? nil : raw
+            }.first
         }
         guard let value = value, !(value is NSNull) else { return nil }
         guard let path = value as? String else {
@@ -562,8 +565,29 @@ final class LibraryClient {
         do {
             let data = try JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed])
             return try JSONDecoder().decode(T.self, from: data)
+        } catch let decodingError as DecodingError {
+            let reason = Self.describeDecodingError(decodingError)
+            throw LibraryError.invalidResponse(detail: "\(prefix)\(reason)")
         } catch {
             throw LibraryError.invalidResponse(detail: "\(prefix)字段不匹配")
+        }
+    }
+
+    private static func describeDecodingError(_ error: DecodingError) -> String {
+        func formatPath(_ path: [CodingKey]) -> String {
+            path.isEmpty ? "根节点" : path.map { $0.stringValue }.joined(separator: ".")
+        }
+        switch error {
+        case .keyNotFound(let key, let ctx):
+            return "缺少字段 \(formatPath(ctx.codingPath + [key]))"
+        case .typeMismatch(let type, let ctx):
+            return "类型不符 \(formatPath(ctx.codingPath))(\(type))"
+        case .valueNotFound(let type, let ctx):
+            return "空值 \(formatPath(ctx.codingPath))(\(type))"
+        case .dataCorrupted(let ctx):
+            return "数据异常 \(formatPath(ctx.codingPath))"
+        @unknown default:
+            return "字段不匹配"
         }
     }
 

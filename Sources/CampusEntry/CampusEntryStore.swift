@@ -343,7 +343,7 @@ final class CampusEntryStore: ObservableObject {
                     let seedCookie = pureWebVPNCookie.isEmpty ? attempt.cookie : pureWebVPNCookie
                     if let bootstrapped = try? await client.bootstrapCASLogin(cookieHeader: seedCookie, route: .webVPN),
                        !bootstrapped.isEmpty {
-                        if !pureWebVPNCookie.isEmpty && bootstrapped != pureWebVPNCookie {
+                        if bootstrapped != pureWebVPNCookie {
                             authProvider.updateWebVPNCookieIfRefreshed(bootstrapped)
                         }
                         do {
