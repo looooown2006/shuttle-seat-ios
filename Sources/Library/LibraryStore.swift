@@ -91,10 +91,12 @@ final class LibraryStore: ObservableObject {
 
     func ensureSession() async throws -> (cookieHeader: String, user: LibraryUserInfo) {
         if !(await authProvider.refreshWebVPNSessionIfNeeded()) {
+            DebugLog.warn("LIB-STORE", "ensureSession: refreshWebVPNSessionIfNeeded=false")
             needsLibraryAuth = true
             throw LibraryError.authRequired
         }
         guard let session = authProvider.webVPNSession, !session.cookieHeader.isEmpty else {
+            DebugLog.warn("LIB-STORE", "ensureSession: webVPNSession 为空")
             needsLibraryAuth = true
             throw LibraryError.authRequired
         }
@@ -103,11 +105,13 @@ final class LibraryStore: ObservableObject {
             userInfo = result.user
             cachedToken = result.user.token
             needsLibraryAuth = false
+            DebugLog.info("LIB-STORE", "ensureSession: ok accNo=\(result.user.accNo) hasToken=\(!result.user.token.isEmpty)")
             if let serverDate = result.serverDate {
                 serverClockOffsetSeconds = min(30, max(-30, serverDate.timeIntervalSinceNow))
             }
             return (session.cookieHeader, result.user)
         } catch LibraryError.authRequired, LibraryError.tokenExpired {
+            DebugLog.warn("LIB-STORE", "ensureSession: fetchUserInfo 需认证，尝试 bootstrapCASLogin")
             // Try silent CAS SSO handshake first so WebVPN users don't have to re-authenticate manually.
             do {
                 let bootstrappedCookie = try await client.bootstrapCASLogin(cookieHeader: session.cookieHeader)
@@ -118,6 +122,7 @@ final class LibraryStore: ObservableObject {
                 userInfo = result.user
                 cachedToken = result.user.token
                 needsLibraryAuth = false
+                DebugLog.info("LIB-STORE", "ensureSession: CAS 引导成功 accNo=\(result.user.accNo)")
                 if let serverDate = result.serverDate {
                     serverClockOffsetSeconds = min(30, max(-30, serverDate.timeIntervalSinceNow))
                 }
@@ -125,11 +130,14 @@ final class LibraryStore: ObservableObject {
             } catch is CancellationError {
                 throw CancellationError()
             } catch LibraryError.network(let message) {
+                DebugLog.error("LIB-STORE", "ensureSession: CAS 引导网络失败 \(message)")
                 throw LibraryError.network(message)
             } catch LibraryError.authRequired, LibraryError.tokenExpired {
+                DebugLog.error("LIB-STORE", "ensureSession: CAS 引导后仍需认证")
                 needsLibraryAuth = true
                 throw LibraryError.authRequired
             } catch {
+                DebugLog.error("LIB-STORE", "ensureSession: CAS 引导异常 \(error.localizedDescription)")
                 needsLibraryAuth = true
                 throw LibraryError.authRequired
             }

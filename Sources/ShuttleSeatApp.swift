@@ -25,6 +25,7 @@ struct ShuttleSeatApp: App {
         _bookingStore = StateObject(wrappedValue: booking)
         _libraryStore = StateObject(wrappedValue: library)
         _campusEntryStore = StateObject(wrappedValue: campusEntry)
+        LANLogServer.shared.startIfEnabled()
     }
 
     var body: some Scene {
@@ -40,6 +41,7 @@ struct ShuttleSeatApp: App {
                         bookingStore.handleBecomeActive()
                         webVPNStore.handleBecomeActive()
                         libraryStore.handleBecomeActive()
+                        LANLogServer.shared.refreshAddress()
                     }
                 }
                 .onOpenURL { url in

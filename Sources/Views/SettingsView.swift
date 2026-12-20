@@ -64,6 +64,7 @@ struct SettingsView: View {
                 backgroundKeepAliveSection
                 paymentRelaySection
                 defaultPreferencesSection
+                lanLogSection
             }
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("设置")
@@ -533,6 +534,10 @@ private struct SettingsWebVPNSection: View {
         }
     }
 
+    private var lanLogSection: some View {
+        SettingsLANLogSection()
+    }
+
     private func nonEmpty(_ text: String?) -> String? {
         guard let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
@@ -632,6 +637,61 @@ private struct SettingsVisitorSessionSection: View {
                 }
             }
             .padding(.vertical, 2)
+        }
+    }
+}
+
+private struct SettingsLANLogSection: View {
+    @ObservedObject private var logStore = DebugLogStore.shared
+    @ObservedObject private var server = LANLogServer.shared
+    @State private var copied = false
+
+    var body: some View {
+        Section("局域网日志") {
+            Toggle("自动记录详细日志", isOn: $logStore.isEnabled)
+                .tint(AppTheme.accent)
+
+            if logStore.isEnabled {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(server.lanURL.isEmpty ? "正在启动服务..." : server.lanURL)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(server.isRunning ? AppTheme.accent : .secondary)
+                            .lineLimit(1)
+                        Text("已记录 \(logStore.entryCount) 条")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 6)
+                    if !server.lanURL.isEmpty {
+                        Button(copied ? "已复制" : "复制地址") {
+                            UIPasteboard.general.string = server.lanURL
+                            copied = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                copied = false
+                            }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.borderless)
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    Button("复制全部日志") {
+                        UIPasteboard.general.string = logStore.plainText()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.borderless)
+
+                    Spacer(minLength: 0)
+
+                    Button("清空日志", role: .destructive) {
+                        logStore.clear()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.borderless)
+                }
+            }
         }
     }
 }

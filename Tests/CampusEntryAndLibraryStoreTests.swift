@@ -1367,4 +1367,42 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
         XCTAssertEqual(error.localizedDescription, "图书馆响应格式无效（reserve 缺少 code）")
         XCTAssertEqual(LibraryError.invalidResponse().localizedDescription, "图书馆响应格式无效")
     }
+
+    func testLibraryReservationItemDecodesHARPayloadWithNullDevName() throws {
+        let data = jsonData([
+            "uuid": "d9be30c11bc94d61a758152f1e1d1bcc",
+            "resvId": 101568,
+            "classKind": 8,
+            "resvDate": 20261212,
+            "resvBeginTime": "2026-12-12T06:25:00.000+00:00",
+            "resvEndTime": "2026-12-12T10:25:00.000+00:00",
+            "resvStatus": 1093,
+            "endEarly": true,
+            "devName": NSNull(),
+            "resvDevInfoList": [
+                ["devName": "2N183", "roomName": "二层北区", "labName": "图书馆二层"]
+            ],
+            "resvMemberInfoList": [
+                ["trueName": "测试用户", "logonName": "2024001"]
+            ]
+        ])
+        let item = try JSONDecoder().decode(LibraryReservationItem.self, from: data)
+        XCTAssertEqual(item.uuid, "d9be30c11bc94d61a758152f1e1d1bcc")
+        XCTAssertEqual(item.devName, "2N183")
+        XCTAssertEqual(item.roomName, "二层北区")
+        XCTAssertEqual(item.labName, "图书馆二层")
+        XCTAssertEqual(item.memberNames, ["测试用户"])
+        XCTAssertTrue(item.isActive)
+        XCTAssertFalse(item.isCancellable)
+    }
+
+    func testDebugLogStoreRedactsSecretsAndStoresEntries() {
+        let raw = "Cookie: wengine_vpn_ticketwebvpn_bucm_edu_cn=secret123; token: abc456; 110101200001011234"
+        let redacted = DebugLogStore.redact(raw)
+        XCTAssertFalse(redacted.contains("secret123"))
+        XCTAssertFalse(redacted.contains("abc456"))
+        XCTAssertFalse(redacted.contains("110101200001011234"))
+        XCTAssertTrue(redacted.contains("[REDACTED]"))
+        XCTAssertTrue(redacted.contains("[IDCARD]"))
+    }
 }

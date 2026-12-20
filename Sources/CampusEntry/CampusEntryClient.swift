@@ -693,19 +693,24 @@ final class CampusEntryClient {
         refererPath: String = "newservice/fe/site/m_portalHome",
         using transport: URLSession? = nil, requireOK: Bool = true
     ) async throws -> [String: Any] {
+        let label = Self.endpointLabel(path)
+        let method = fields == nil ? "GET" : "POST"
+        let startedAt = Date()
         let data = try await requestData(
             path: path, route: route, cookieHeader: cookieHeader, query: query,
             fields: fields, refererPath: refererPath, using: transport
         )
-        let label = Self.endpointLabel(path)
+        let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             let snippet = String(decoding: data.prefix(80), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            DebugLog.error("ENTRY", "\(method) \(route.rawValue) \(label) \(elapsedMs)ms 非JSON")
             if snippet.lowercased().contains("<html") || snippet.lowercased().contains("<!doctype") {
                 throw CampusEntryError.invalidResponse(detail: "\(label) 返回网页")
             }
             throw CampusEntryError.invalidResponse(detail: "\(label) 非 JSON")
         }
         guard let error = Self.string(object["e"]) else {
+            DebugLog.error("ENTRY", "\(method) \(route.rawValue) \(label) \(elapsedMs)ms 缺少e keys=\(object.keys.sorted().joined(separator: ","))")
             if let altCode = Self.string(object["code"] ?? object["errno"] ?? object["status"])?.uppercased(),
                Self.authErrorCodes.contains(altCode) {
                 throw CampusEntryError.authenticationRequired
@@ -718,13 +723,16 @@ final class CampusEntryClient {
         }
         if error != "OK" {
             let code = error.uppercased()
+            let detail = Self.extractErrorDetail(from: object)
+            DebugLog.warn("ENTRY", "\(method) \(route.rawValue) \(label) \(elapsedMs)ms e=\(error) detail=\(detail)")
             if Self.authErrorCodes.contains(code) {
                 throw CampusEntryError.authenticationRequired
             }
             if requireOK {
-                let detail = Self.extractErrorDetail(from: object)
                 throw CampusEntryError.applicationUnavailable(detail: detail.isEmpty ? nil : detail)
             }
+        } else {
+            DebugLog.info("ENTRY", "\(method) \(route.rawValue) \(label) \(elapsedMs)ms e=OK")
         }
         return object
     }

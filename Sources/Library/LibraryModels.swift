@@ -294,6 +294,126 @@ struct LibraryReservationItem: Codable, Identifiable, Equatable {
     var memberNames: [String]
     var isCancellable: Bool
     var isActive: Bool
+
+    init(
+        uuid: String, resvId: Int, classKind: Int, resvDate: Int,
+        resvBeginTime: String, resvEndTime: String, resvStatus: Int, endEarly: Bool,
+        devName: String, roomName: String, labName: String, memberNames: [String],
+        isCancellable: Bool, isActive: Bool
+    ) {
+        self.uuid = uuid
+        self.resvId = resvId
+        self.classKind = classKind
+        self.resvDate = resvDate
+        self.resvBeginTime = resvBeginTime
+        self.resvEndTime = resvEndTime
+        self.resvStatus = resvStatus
+        self.endEarly = endEarly
+        self.devName = devName
+        self.roomName = roomName
+        self.labName = labName
+        self.memberNames = memberNames
+        self.isCancellable = isCancellable
+        self.isActive = isActive
+    }
+
+    private struct DevInfoEntry: Decodable {
+        var devName: String?
+        var roomName: String?
+        var labName: String?
+    }
+
+    private struct MemberInfoEntry: Decodable {
+        var trueName: String?
+        var logonName: String?
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case uuid, resvId, classKind, resvDate, resvBeginTime, resvEndTime, resvStatus, endEarly
+        case devName, roomName, labName, memberNames, isCancellable, isActive
+        case resvDevInfoList, resvMemberInfoList, resvDelTime, resvEndRealTime
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let intResvId = (try? c.decodeIfPresent(Int.self, forKey: .resvId))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .resvId)).flatMap(Int.init)
+            ?? 0
+        resvId = intResvId
+        let rawUuid = (try? c.decodeIfPresent(String.self, forKey: .uuid))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        uuid = (rawUuid?.isEmpty == false ? rawUuid : nil) ?? String(intResvId)
+        classKind = (try? c.decodeIfPresent(Int.self, forKey: .classKind))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .classKind)).flatMap(Int.init)
+            ?? 8
+        resvDate = (try? c.decodeIfPresent(Int.self, forKey: .resvDate))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .resvDate)).flatMap(Int.init)
+            ?? 0
+        resvBeginTime = (try? c.decodeIfPresent(String.self, forKey: .resvBeginTime)) ?? ""
+        resvEndTime = (try? c.decodeIfPresent(String.self, forKey: .resvEndTime)) ?? ""
+        resvStatus = (try? c.decodeIfPresent(Int.self, forKey: .resvStatus))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .resvStatus)).flatMap(Int.init)
+            ?? 0
+        if let flag = try? c.decodeIfPresent(Bool.self, forKey: .endEarly) {
+            endEarly = flag
+        } else if let num = try? c.decodeIfPresent(Int.self, forKey: .endEarly) {
+            endEarly = num != 0
+        } else {
+            endEarly = false
+        }
+
+        let devList = (try? c.decodeIfPresent([DevInfoEntry].self, forKey: .resvDevInfoList)) ?? []
+        let firstDev = devList.first
+        let rawDevName = (try? c.decodeIfPresent(String.self, forKey: .devName))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        devName = (rawDevName?.isEmpty == false ? rawDevName : nil) ?? firstDev?.devName ?? ""
+        let rawRoomName = (try? c.decodeIfPresent(String.self, forKey: .roomName))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        roomName = (rawRoomName?.isEmpty == false ? rawRoomName : nil) ?? firstDev?.roomName ?? ""
+        let rawLabName = (try? c.decodeIfPresent(String.self, forKey: .labName))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        labName = (rawLabName?.isEmpty == false ? rawLabName : nil) ?? firstDev?.labName ?? ""
+
+        if let names = try? c.decodeIfPresent([String].self, forKey: .memberNames), !names.isEmpty {
+            memberNames = names
+        } else {
+            let members = (try? c.decodeIfPresent([MemberInfoEntry].self, forKey: .resvMemberInfoList)) ?? []
+            memberNames = members.compactMap { entry in
+                let trueName = entry.trueName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let trueName, !trueName.isEmpty { return trueName }
+                let logonName = entry.logonName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return logonName?.isEmpty == false ? logonName : nil
+            }
+        }
+
+        let delTime = try? c.decodeIfPresent(String.self, forKey: .resvDelTime)
+        let endRealTime = try? c.decodeIfPresent(String.self, forKey: .resvEndRealTime)
+        let notFinished = (delTime == nil || delTime?.isEmpty == true) && (endRealTime == nil || endRealTime?.isEmpty == true)
+        if let active = try? c.decodeIfPresent(Bool.self, forKey: .isActive) {
+            isActive = active
+        } else {
+            isActive = notFinished
+        }
+        if let cancellable = try? c.decodeIfPresent(Bool.self, forKey: .isCancellable) {
+            isCancellable = cancellable
+        } else {
+            isCancellable = notFinished && !endEarly
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(uuid, forKey: .uuid)
+        try c.encode(resvId, forKey: .resvId)
+        try c.encode(classKind, forKey: .classKind)
+        try c.encode(resvDate, forKey: .resvDate)
+        try c.encode(resvBeginTime, forKey: .resvBeginTime)
+        try c.encode(resvEndTime, forKey: .resvEndTime)
+        try c.encode(resvStatus, forKey: .resvStatus)
+        try c.encode(endEarly, forKey: .endEarly)
+        try c.encode(devName, forKey: .devName)
+        try c.encode(roomName, forKey: .roomName)
+        try c.encode(labName, forKey: .labName)
+        try c.encode(memberNames, forKey: .memberNames)
+        try c.encode(isCancellable, forKey: .isCancellable)
+        try c.encode(isActive, forKey: .isActive)
+    }
 }
 
 enum LibraryPlanKind: String, Codable, Equatable {

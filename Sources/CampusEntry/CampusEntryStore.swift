@@ -330,28 +330,35 @@ final class CampusEntryStore: ObservableObject {
         _ operation: (CampusEntryRoute, String) async throws -> T
     ) async throws -> T {
         let attempts = routeAttempts()
+        DebugLog.info("ENTRY-STORE", "withRouteFallback routes=\(attempts.map(\.route.rawValue).joined(separator: ","))")
         for (index, attempt) in attempts.enumerated() {
             try Task.checkCancellation()
             do {
                 return try await operation(attempt.route, attempt.cookie)
             } catch let error as CampusEntryError {
+                DebugLog.warn("ENTRY-STORE", "route=\(attempt.route.rawValue) 失败: \(error.localizedDescription)")
                 if attempt.route == .webVPN, error == .authenticationRequired {
-                    _ = await authProvider.refreshWebVPNSessionIfNeeded()
+                    let refreshed = await authProvider.refreshWebVPNSessionIfNeeded()
+                    DebugLog.info("ENTRY-STORE", "refreshWebVPNSessionIfNeeded=\(refreshed)")
                     let pureWebVPNCookie = WebVPNClient.normalizeCookieHeader(
                         authProvider.webVPNSession?.cookieHeader ?? ""
                     )
                     let seedCookie = pureWebVPNCookie.isEmpty ? attempt.cookie : pureWebVPNCookie
                     if let bootstrapped = try? await client.bootstrapCASLogin(cookieHeader: seedCookie, route: .webVPN),
                        !bootstrapped.isEmpty {
+                        DebugLog.info("ENTRY-STORE", "CAS 引导成功，重试 webVPN")
                         if bootstrapped != pureWebVPNCookie {
                             authProvider.updateWebVPNCookieIfRefreshed(bootstrapped)
                         }
                         do {
                             return try await operation(.webVPN, bootstrapped)
                         } catch let retryError as CampusEntryError {
+                            DebugLog.warn("ENTRY-STORE", "CAS 引导后重试仍失败: \(retryError.localizedDescription)")
                             guard retryError.allowsRouteFallback, index + 1 < attempts.count else { throw retryError }
                             continue
                         }
+                    } else {
+                        DebugLog.warn("ENTRY-STORE", "CAS 引导未通过")
                     }
                 }
                 guard error.allowsRouteFallback, index + 1 < attempts.count else { throw error }

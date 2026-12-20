@@ -438,20 +438,36 @@ final class LibraryClient {
         if let body = body {
             request.httpMethod = "POST"
             request.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Content-Type")
+            var origin = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+            origin?.path = ""
+            origin?.query = nil
+            if let originString = origin?.url?.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")),
+               !originString.isEmpty {
+                request.setValue(originString, forHTTPHeaderField: "Origin")
+            }
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
+        let startedAt = Date()
+        let method = request.httpMethod ?? "GET"
+        let hasToken = !token.isEmpty
+        let hasCookie = !cookieHeader.isEmpty
         let (data, response) = try await perform(request)
+        let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            DebugLog.error("LIB", "\(method) \(path) HTTP \(response.statusCode) \(elapsedMs)ms 非JSON hasToken=\(hasToken) hasCookie=\(hasCookie)")
             throw LibraryError.invalidResponse(detail: "\(path) 非 JSON")
         }
         guard let code = Self.integer(object["code"]) else {
+            DebugLog.error("LIB", "\(method) \(path) HTTP \(response.statusCode) \(elapsedMs)ms 缺少code keys=\(object.keys.sorted().joined(separator: ","))")
             throw LibraryError.invalidResponse(detail: "\(path) 缺少 code")
         }
         let message = (object["message"] as? String) ?? (object["msg"] as? String) ?? ""
         if code == 30001 || code == 30002 || message.contains("未登录") || message.contains("未登陆") {
+            DebugLog.warn("LIB", "\(method) \(path) HTTP \(response.statusCode) \(elapsedMs)ms 需登录 code=\(code) msg=\(message) hasToken=\(hasToken)")
             throw LibraryError.authRequired
         }
         guard code == 0 || code == 200 else {
+            DebugLog.warn("LIB", "\(method) \(path) HTTP \(response.statusCode) \(elapsedMs)ms code=\(code) msg=\(message)")
             if message.lowercased().contains("token") && ["过期", "失效", "expired", "invalid"].contains(where: message.lowercased().contains) {
                 throw LibraryError.tokenExpired
             }
@@ -459,6 +475,7 @@ final class LibraryClient {
             if error.isRetryableSeatConflict { throw LibraryError.seatUnavailable(message) }
             throw error
         }
+        DebugLog.info("LIB", "\(method) \(path) HTTP \(response.statusCode) \(elapsedMs)ms code=\(code) msg=\(message) hasToken=\(hasToken)")
         return (object, response)
     }
 
@@ -490,6 +507,7 @@ final class LibraryClient {
         let destination = URL(string: location, relativeTo: response.url)?.absoluteURL
         if response.statusCode == 401 || response.statusCode == 403 ||
             Self.isLoginURL(response.url) || Self.isLoginURL(destination) {
+            DebugLog.warn("LIB", "perform \(request.httpMethod ?? "GET") \(request.url?.path ?? "") HTTP \(response.statusCode) 触发登录跳转 loc=\(location)")
             throw LibraryError.authRequired
         }
         let prefix = String(decoding: data.prefix(512), as: UTF8.self)
@@ -497,6 +515,7 @@ final class LibraryClient {
         if response.mimeType?.lowercased().contains("html") == true ||
             prefix.hasPrefix("<!doctype html") || prefix.hasPrefix("<html") ||
             prefix.hasPrefix("<head") || prefix.hasPrefix("<body") {
+            DebugLog.warn("LIB", "perform \(request.httpMethod ?? "GET") \(request.url?.path ?? "") HTTP \(response.statusCode) 返回HTML mime=\(response.mimeType ?? "")")
             throw LibraryError.authRequired
         }
         guard (200..<300).contains(response.statusCode) else {
