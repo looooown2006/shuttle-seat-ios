@@ -102,10 +102,14 @@ final class LibraryStore: ObservableObject {
         }
         do {
             let result = try await client.fetchUserInfo(cookieHeader: session.cookieHeader)
+            guard !result.user.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                DebugLog.warn("LIB-STORE", "ensureSession: fetchUserInfo 返回空 token，触发 CAS 引导")
+                throw LibraryError.tokenExpired
+            }
             userInfo = result.user
             cachedToken = result.user.token
             needsLibraryAuth = false
-            DebugLog.info("LIB-STORE", "ensureSession: ok accNo=\(result.user.accNo) hasToken=\(!result.user.token.isEmpty)")
+            DebugLog.info("LIB-STORE", "ensureSession: ok accNo=\(result.user.accNo) hasToken=true")
             if let serverDate = result.serverDate {
                 serverClockOffsetSeconds = min(30, max(-30, serverDate.timeIntervalSinceNow))
             }
@@ -119,6 +123,10 @@ final class LibraryStore: ObservableObject {
                     authProvider.updateWebVPNCookieIfRefreshed(bootstrappedCookie)
                 }
                 let result = try await client.fetchUserInfo(cookieHeader: bootstrappedCookie)
+                guard !result.user.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    DebugLog.error("LIB-STORE", "ensureSession: CAS 引导后仍返回空 token")
+                    throw LibraryError.authRequired
+                }
                 userInfo = result.user
                 cachedToken = result.user.token
                 needsLibraryAuth = false

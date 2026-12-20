@@ -39,6 +39,9 @@ final class DebugLogStore: ObservableObject {
     @Published private(set) var entryCount: Int = 0
     @Published var isEnabled: Bool {
         didSet {
+            lock.lock()
+            _isEnabled = isEnabled
+            lock.unlock()
             UserDefaults.standard.set(isEnabled, forKey: Self.enabledKey)
             if isEnabled {
                 LANLogServer.shared.startIfEnabled()
@@ -50,6 +53,7 @@ final class DebugLogStore: ObservableObject {
     }
 
     private let lock = NSLock()
+    private var _isEnabled: Bool
     private var entries: [DebugLogEntry] = []
     private var nextId = 1
 
@@ -57,23 +61,26 @@ final class DebugLogStore: ObservableObject {
         if UserDefaults.standard.object(forKey: Self.enabledKey) == nil {
             UserDefaults.standard.set(true, forKey: Self.enabledKey)
         }
-        self.isEnabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
+        let initial = UserDefaults.standard.bool(forKey: Self.enabledKey)
+        self._isEnabled = initial
+        self.isEnabled = initial
     }
 
     func append(level: String, module: String, message: String) {
-        guard isEnabled else { return }
-        let safeMessage = Self.redact(message)
-        let entry: DebugLogEntry
-        let count: Int
         lock.lock()
+        guard _isEnabled else {
+            lock.unlock()
+            return
+        }
+        let safeMessage = Self.redact(message)
         let ts = Self.timeFormatter.string(from: Date())
-        entry = DebugLogEntry(id: nextId, timestamp: ts, level: level, module: module, message: safeMessage)
+        let entry = DebugLogEntry(id: nextId, timestamp: ts, level: level, module: module, message: safeMessage)
         nextId += 1
         entries.append(entry)
         if entries.count > Self.maxEntries {
             entries.removeFirst(entries.count - Self.maxEntries)
         }
-        count = entries.count
+        let count = entries.count
         lock.unlock()
 
         DispatchQueue.main.async { [weak self] in
@@ -103,7 +110,8 @@ final class DebugLogStore: ObservableObject {
     static func redact(_ raw: String) -> String {
         var text = raw.count > 1200 ? String(raw.prefix(1200)) + "…" : raw
         let patterns: [(String, String)] = [
-            ("(?i)(cookie|token|authorization|password|low_code_jwt|wengine_vpn_ticket[^=\\s]*)\\s*[:=]\\s*[^;\\s,\"']+", "$1=[REDACTED]"),
+            ("(?i)(authorization)\\s*[:=]\\s*(?:bearer\\s+|basic\\s+)?[^\\r\\n,;]+", "$1=[REDACTED]"),
+            ("(?i)(cookie|token|password|low_code_jwt|wengine_vpn_ticket[^=\\s]*)\\s*[:=]\\s*[^;\\s,\"']+", "$1=[REDACTED]"),
             ("\\b\\d{17}[0-9Xx]\\b", "[IDCARD]"),
             ("\\b1[3-9]\\d{9}\\b", "[PHONE]")
         ]
