@@ -312,24 +312,26 @@ final class CampusEntryStore: ObservableObject {
         let webVPN = authProvider.webVPNSession
         var attempts: [(route: CampusEntryRoute, cookie: String, source: String, canBootstrapCAS: Bool)] = []
 
-        // Visitor QR login through WebVPN creates a separate workflow session.
-        // Keep it isolated from the student WebVPN cookie and try it first.
+        // A visitor session carries the identity required by visitor endpoints.
+        // Never replace it with the student's WebVPN session after visitor auth fails.
         if let visitor, visitor.viaWebVPN {
             let cookie = WebVPNClient.normalizeCookieHeader(visitor.cookieHeader)
             if !cookie.isEmpty {
                 attempts.append((.webVPN, cookie, "visitor-webVPN", false))
             }
-        }
-        if let webVPN {
-            let cookie = WebVPNClient.normalizeCookieHeader(webVPN.cookieHeader)
-            if !cookie.isEmpty {
-                attempts.append((.webVPN, cookie, "student-webVPN", true))
-            }
+            return attempts
         }
         if let visitor, !visitor.viaWebVPN {
             let cookie = WebVPNClient.normalizeCookieHeader(visitor.cookieHeader)
             if !cookie.isEmpty {
                 attempts.append((.direct, cookie, "visitor-direct", false))
+            }
+            return attempts
+        }
+        if let webVPN {
+            let cookie = WebVPNClient.normalizeCookieHeader(webVPN.cookieHeader)
+            if !cookie.isEmpty {
+                attempts.append((.webVPN, cookie, "student-webVPN", true))
             }
         }
         return attempts
@@ -345,7 +347,7 @@ final class CampusEntryStore: ObservableObject {
             do {
                 return try await operation(attempt.route, attempt.cookie)
             } catch let error as CampusEntryError {
-                DebugLog.warn("ENTRY-STORE", "route=\(attempt.route.rawValue) 失败: \(error.localizedDescription)")
+                DebugLog.warn("ENTRY-STORE", "route=\(attempt.source) 失败: \(error.localizedDescription)")
                 if attempt.route == .webVPN, attempt.canBootstrapCAS, error == .authenticationRequired {
                     let refreshed = await authProvider.refreshWebVPNSessionIfNeeded()
                     DebugLog.info("ENTRY-STORE", "refreshWebVPNSessionIfNeeded=\(refreshed)")

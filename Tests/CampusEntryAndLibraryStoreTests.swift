@@ -1185,6 +1185,36 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testCampusEntryDoesNotFallbackFromVisitorToStudentSession() async {
+        let client = makeMockCampusClient()
+        let auth = MockWebVPNAuth()
+        auth.visitorSession = CampusVisitorSession(cookieHeader: "eai-sess=visitor", viaWebVPN: true)
+        auth.webVPNSession = WebVPNSession(cookieHeader: "wengine-vpn-ticket=student")
+        let store = CampusEntryStore(
+            authProvider: auth,
+            client: client,
+            vault: MockStoreVault(),
+            stateDirectory: tempDir,
+            registerBridge: false
+        )
+        store.upsertProfile(CampusEntryProfile(
+            id: "visitor-only", name: "访客", idCard: "110101200001011234", mobile: "13800138000", isDefault: true
+        ))
+        MockCampusURLProtocol.handler = { _ in
+            return (200, self.jsonData(["e": "UN_AUTH", "m": "未认证！", "d": NSNull()]))
+        }
+
+        let outcome = await store.submitEntry(source: .app, forceRepeat: true)
+
+        guard case .failure(let message) = outcome else {
+            XCTFail("Expected visitor auth failure")
+            return
+        }
+        XCTAssertTrue(message.contains("访客登录已失效"))
+        XCTAssertFalse(auth.webVPNSession?.cookieHeader.contains("bootstrapped") == true)
+    }
+
+    @MainActor
     func testCampusEntryStoreBootstrapsWebVPNCASLoginOnUnAuth() async {
         let client = makeMockCampusClient()
         let auth = MockWebVPNAuth()
