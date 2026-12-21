@@ -312,8 +312,13 @@ final class CampusEntryStore: ObservableObject {
         let webVPN = authProvider.webVPNSession
         var attempts: [(route: CampusEntryRoute, cookie: String, source: String, canBootstrapCAS: Bool)] = []
 
-        // A visitor session carries the identity required by visitor endpoints.
-        // Never replace it with the student's WebVPN session after visitor auth fails.
+        if let webVPN {
+            let cookie = WebVPNClient.normalizeCookieHeader(webVPN.cookieHeader)
+            if !cookie.isEmpty {
+                attempts.append((.webVPN, cookie, "student-webVPN", true))
+                return attempts
+            }
+        }
         if let visitor, visitor.viaWebVPN {
             let cookie = WebVPNClient.normalizeCookieHeader(visitor.cookieHeader)
             if !cookie.isEmpty {
@@ -325,13 +330,6 @@ final class CampusEntryStore: ObservableObject {
             let cookie = WebVPNClient.normalizeCookieHeader(visitor.cookieHeader)
             if !cookie.isEmpty {
                 attempts.append((.direct, cookie, "visitor-direct", false))
-            }
-            return attempts
-        }
-        if let webVPN {
-            let cookie = WebVPNClient.normalizeCookieHeader(webVPN.cookieHeader)
-            if !cookie.isEmpty {
-                attempts.append((.webVPN, cookie, "student-webVPN", true))
             }
         }
         return attempts
