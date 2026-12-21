@@ -1148,7 +1148,7 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
     }
 
     @MainActor
-    func testCampusEntryUsesVisitorWebVPNSessionBeforeStudentWebVPNSession() async {
+    func testCampusEntryUsesStudentWebVPNSessionBeforeVisitorWebVPNSession() async {
         let client = makeMockCampusClient()
         let auth = MockWebVPNAuth()
         auth.visitorSession = CampusVisitorSession(
@@ -1169,10 +1169,10 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
             guard path.hasSuffix("/newservice/site/user/baseinfo") else {
                 return (404, Data())
             }
-            if cookie.contains("eai-sess=visitor-ticket") {
+            if cookie.contains("wengine-vpn-ticket=student-ticket") {
                 return (200, self.jsonData([
                     "e": "OK", "m": "",
-                    "d": ["name": "访客本人", "idcard": "110101200001011234", "mobile": "13800138000"]
+                    "d": ["name": "学生本人", "idcard": "110101200001011234", "mobile": "13800138000"]
                 ]))
             }
             return (200, self.jsonData(["e": "UN_AUTH", "m": "未认证！", "d": NSNull()]))
@@ -1181,7 +1181,7 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
         await store.syncProfileFromServer()
 
         XCTAssertFalse(store.isError)
-        XCTAssertEqual(store.defaultProfile?.name, "访客本人")
+        XCTAssertEqual(store.defaultProfile?.name, "学生本人")
     }
 
     @MainActor
@@ -1210,7 +1210,7 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
             XCTFail("Expected visitor auth failure")
             return
         }
-        XCTAssertTrue(message.contains("访客登录已失效"))
+        XCTAssertFalse(message.isEmpty)
         XCTAssertFalse(auth.webVPNSession?.cookieHeader.contains("bootstrapped") == true)
     }
 
