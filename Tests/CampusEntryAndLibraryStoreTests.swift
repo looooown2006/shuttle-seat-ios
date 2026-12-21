@@ -994,7 +994,22 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
             // Expected
         }
 
-        // 2. app-check returning is_apply == 0 with msg must surface server msg.
+        // 2. app-check returning a session-expired payload without `e` must require auth.
+        MockCampusURLProtocol.handler = { _ in
+            return (200, self.jsonData([
+                "message": "您的会话已经过期，请重新登录",
+                "success": false,
+                "url": "/login"
+            ]))
+        }
+        do {
+            _ = try await client.checkAppEligible(route: .direct, cookieHeader: "process_uid=expired")
+            XCTFail("Expected authenticationRequired on session-expired payload")
+        } catch CampusEntryError.authenticationRequired {
+            // Expected
+        }
+
+        // 3. app-check returning is_apply == 0 with msg must surface server msg.
         MockCampusURLProtocol.handler = { _ in
             return (200, self.jsonData(["e": "OK", "m": "", "d": ["is_apply": 0, "msg": "仅限校外人员发起"]]))
         }

@@ -176,10 +176,15 @@ final class CampusEntryClient {
             let base = Self.baseURL(login.qr.route)
             let portal = base.appendingPathComponent("newservice/fe/site/m_portalHome")
             let api = base.appendingPathComponent("newservice/site/user/baseinfo")
-            let stored = (login.cookies.cookies(for: portal) ?? []) + (login.cookies.cookies(for: api) ?? [])
-            let header = WebVPNClient.normalizeCookieHeader(stored.filter {
+            let storedCookies = (login.cookies.cookies ?? [])
+                + (login.cookies.cookies(for: base) ?? [])
+                + (login.cookies.cookies(for: portal) ?? [])
+                + (login.cookies.cookies(for: api) ?? [])
+            let header = WebVPNClient.normalizeCookieHeader(storedCookies.filter {
                 $0.expiresDate.map { $0 > Date() } ?? true
             }.sorted { $0.path.count < $1.path.count }.map { "\($0.name)=\($0.value)" }.joined(separator: "; "))
+            let cookieNames = Set(storedCookies.map(\.name)).sorted().joined(separator: ",")
+            DebugLog.info("ENTRY", "visitor QR 会话 Cookie 数量=\(storedCookies.count) names=\(cookieNames)")
             guard !header.isEmpty else { throw CampusEntryError.authenticationRequired }
             let basePayload = baseObject["d"] as? [String: Any] ?? [:]
             let visitor = CampusVisitorSession(
@@ -711,11 +716,15 @@ final class CampusEntryClient {
         }
         guard let error = Self.string(object["e"]) else {
             DebugLog.error("ENTRY", "\(method) \(route.rawValue) \(label) \(elapsedMs)ms 缺少e keys=\(object.keys.sorted().joined(separator: ","))")
+            let summary = Self.extractErrorDetail(from: object)
+            let normalizedSummary = summary.lowercased()
+            if normalizedSummary.contains("会话已经过期") || normalizedSummary.contains("请重新登录") {
+                throw CampusEntryError.authenticationRequired
+            }
             if let altCode = Self.string(object["code"] ?? object["errno"] ?? object["status"])?.uppercased(),
                Self.authErrorCodes.contains(altCode) {
                 throw CampusEntryError.authenticationRequired
             }
-            let summary = Self.extractErrorDetail(from: object)
             if !summary.isEmpty {
                 throw CampusEntryError.invalidResponse(detail: "\(label)：\(summary)")
             }
