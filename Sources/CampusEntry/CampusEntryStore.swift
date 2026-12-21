@@ -307,20 +307,29 @@ final class CampusEntryStore: ObservableObject {
         isError = error
     }
 
-    private func routeAttempts() -> [(route: CampusEntryRoute, cookie: String)] {
+    private func routeAttempts() -> [(route: CampusEntryRoute, cookie: String, source: String, canBootstrapCAS: Bool)] {
         let visitor = authProvider.visitorSession
         let webVPN = authProvider.webVPNSession
-        var attempts: [(route: CampusEntryRoute, cookie: String)] = []
-        if let webVPN = webVPN {
-            let cookie = WebVPNClient.normalizeCookieHeader(webVPN.cookieHeader)
-            if !cookie.isEmpty {
-                attempts.append((.webVPN, cookie))
-            }
-        }
-        if let visitor = visitor, !visitor.viaWebVPN {
+        var attempts: [(route: CampusEntryRoute, cookie: String, source: String, canBootstrapCAS: Bool)] = []
+
+        // Visitor QR login through WebVPN creates a separate workflow session.
+        // Keep it isolated from the student WebVPN cookie and try it first.
+        if let visitor, visitor.viaWebVPN {
             let cookie = WebVPNClient.normalizeCookieHeader(visitor.cookieHeader)
             if !cookie.isEmpty {
-                attempts.append((.direct, cookie))
+                attempts.append((.webVPN, cookie, "visitor-webVPN", false))
+            }
+        }
+        if let webVPN {
+            let cookie = WebVPNClient.normalizeCookieHeader(webVPN.cookieHeader)
+            if !cookie.isEmpty {
+                attempts.append((.webVPN, cookie, "student-webVPN", true))
+            }
+        }
+        if let visitor, !visitor.viaWebVPN {
+            let cookie = WebVPNClient.normalizeCookieHeader(visitor.cookieHeader)
+            if !cookie.isEmpty {
+                attempts.append((.direct, cookie, "visitor-direct", false))
             }
         }
         return attempts
@@ -330,14 +339,14 @@ final class CampusEntryStore: ObservableObject {
         _ operation: (CampusEntryRoute, String) async throws -> T
     ) async throws -> T {
         let attempts = routeAttempts()
-        DebugLog.info("ENTRY-STORE", "withRouteFallback routes=\(attempts.map(\.route.rawValue).joined(separator: ","))")
+        DebugLog.info("ENTRY-STORE", "withRouteFallback routes=\(attempts.map { "\($0.source):\($0.route.rawValue)" }.joined(separator: ","))")
         for (index, attempt) in attempts.enumerated() {
             try Task.checkCancellation()
             do {
                 return try await operation(attempt.route, attempt.cookie)
             } catch let error as CampusEntryError {
                 DebugLog.warn("ENTRY-STORE", "route=\(attempt.route.rawValue) 失败: \(error.localizedDescription)")
-                if attempt.route == .webVPN, error == .authenticationRequired {
+                if attempt.route == .webVPN, attempt.canBootstrapCAS, error == .authenticationRequired {
                     let refreshed = await authProvider.refreshWebVPNSessionIfNeeded()
                     DebugLog.info("ENTRY-STORE", "refreshWebVPNSessionIfNeeded=\(refreshed)")
                     let pureWebVPNCookie = WebVPNClient.normalizeCookieHeader(

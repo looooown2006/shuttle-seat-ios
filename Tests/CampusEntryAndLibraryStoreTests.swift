@@ -1133,6 +1133,43 @@ final class CampusEntryAndLibraryStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testCampusEntryUsesVisitorWebVPNSessionBeforeStudentWebVPNSession() async {
+        let client = makeMockCampusClient()
+        let auth = MockWebVPNAuth()
+        auth.visitorSession = CampusVisitorSession(
+            cookieHeader: "eai-sess=visitor-ticket", viaWebVPN: true
+        )
+        auth.webVPNSession = WebVPNSession(cookieHeader: "wengine-vpn-ticket=student-ticket")
+        let store = CampusEntryStore(
+            authProvider: auth,
+            client: client,
+            vault: MockStoreVault(),
+            stateDirectory: tempDir,
+            registerBridge: false
+        )
+
+        MockCampusURLProtocol.handler = { request in
+            let path = request.url?.path ?? ""
+            let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
+            guard path.hasSuffix("/newservice/site/user/baseinfo") else {
+                return (404, Data())
+            }
+            if cookie.contains("eai-sess=visitor-ticket") {
+                return (200, self.jsonData([
+                    "e": "OK", "m": "",
+                    "d": ["name": "访客本人", "idcard": "110101200001011234", "mobile": "13800138000"]
+                ]))
+            }
+            return (200, self.jsonData(["e": "UN_AUTH", "m": "未认证！", "d": NSNull()]))
+        }
+
+        await store.syncProfileFromServer()
+
+        XCTAssertFalse(store.isError)
+        XCTAssertEqual(store.defaultProfile?.name, "访客本人")
+    }
+
+    @MainActor
     func testCampusEntryStoreBootstrapsWebVPNCASLoginOnUnAuth() async {
         let client = makeMockCampusClient()
         let auth = MockWebVPNAuth()
