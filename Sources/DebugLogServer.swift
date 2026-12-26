@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import Combine
+import Security
 
 struct DebugLogEntry: Codable, Identifiable, Equatable {
     let id: Int
@@ -57,11 +58,24 @@ final class DebugLogStore: ObservableObject {
     private var entries: [DebugLogEntry] = []
     private var nextId = 1
 
+    static var defaultEnabled: Bool {
+        #if DEBUG
+        return true
+        #else
+        return false
+        #endif
+    }
+
     private init() {
         if UserDefaults.standard.object(forKey: Self.enabledKey) == nil {
-            UserDefaults.standard.set(true, forKey: Self.enabledKey)
+            UserDefaults.standard.set(Self.defaultEnabled, forKey: Self.enabledKey)
         }
+        #if DEBUG
         let initial = UserDefaults.standard.bool(forKey: Self.enabledKey)
+        #else
+        let initial = false
+        UserDefaults.standard.set(false, forKey: Self.enabledKey)
+        #endif
         self.enabledMirror = initial
         self.isEnabled = initial
     }
@@ -137,6 +151,11 @@ final class LANLogServer: ObservableObject {
     private let queue = DispatchQueue(label: "com.shuttleseat.ios.lan-log-server")
     private var listener: NWListener?
     private var didFallbackPort = false
+    private let sessionToken: String = {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }()
 
     private init() {}
 
@@ -147,10 +166,19 @@ final class LANLogServer: ObservableObject {
 
     func refreshAddress() {
         let port = boundPort
-        let ip = Self.localWiFiIPv4() ?? "127.0.0.1"
+        let ip = Self.bindHostLabel()
+        let token = sessionToken
         DispatchQueue.main.async { [weak self] in
-            self?.lanURL = "http://\(ip):\(port)/"
+            self?.lanURL = "http://\(ip):\(port)/?token=\(token)"
         }
+    }
+
+    static func bindHostLabel() -> String {
+        #if DEBUG
+        return localWiFiIPv4() ?? "127.0.0.1"
+        #else
+        return "127.0.0.1"
+        #endif
     }
 
     func stop() {
@@ -172,21 +200,30 @@ final class LANLogServer: ObservableObject {
             do {
                 let params = NWParameters.tcp
                 params.allowLocalEndpointReuse = true
+                #if !DEBUG
+                params.requiredLocalEndpoint = NWEndpoint.hostPort(
+                    host: .ipv4(.loopback),
+                    port: NWEndpoint.Port(rawValue: port) ?? .any
+                )
+                let newListener = try NWListener(using: params)
+                #else
                 let nwPort = NWEndpoint.Port(rawValue: port) ?? .any
                 let newListener = try NWListener(using: params, on: nwPort)
+                #endif
                 newListener.stateUpdateHandler = { [weak self] state in
                     guard let self else { return }
                     switch state {
                     case .ready:
                         let actualPort = newListener.port?.rawValue ?? port
-                        let ip = Self.localWiFiIPv4() ?? "127.0.0.1"
+                        let ip = Self.bindHostLabel()
+                        let accessURL = "http://\(ip):\(actualPort)/?token=\(self.sessionToken)"
                         DispatchQueue.main.async {
                             self.isRunning = true
                             self.boundPort = actualPort
-                            self.lanURL = "http://\(ip):\(actualPort)/"
+                            self.lanURL = accessURL
                             self.lastError = ""
                         }
-                        DebugLog.info("LOG", "局域网日志服务已就绪: http://\(ip):\(actualPort)/")
+                        DebugLog.info("LOG", "诊断日志服务已就绪（已启用随机令牌鉴权）")
                     case .failed(let error):
                         newListener.cancel()
                         self.listener = nil
@@ -221,15 +258,62 @@ final class LANLogServer: ObservableObject {
         }
     }
 
+    private func isRequestAuthorized(rawHeader: String, rawPath: String) -> Bool {
+        if let token = Self.queryToken(from: rawPath), Self.constantTimeEqual(token, sessionToken) {
+            return true
+        }
+        for line in rawHeader.components(separatedBy: "\r\n").dropFirst() {
+            let lower = line.lowercased()
+            if lower.hasPrefix("authorization:") {
+                let value = line.dropFirst("authorization:".count).trimmingCharacters(in: .whitespaces)
+                if value.lowercased().hasPrefix("bearer ") {
+                    let candidate = String(value.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+                    if Self.constantTimeEqual(candidate, sessionToken) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private static func queryToken(from rawPath: String) -> String? {
+        guard let comps = URLComponents(string: "http://localhost" + rawPath) else { return nil }
+        return comps.queryItems?.first(where: { $0.name == "token" })?.value
+    }
+
+    private static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+        let ab = Array(a.utf8)
+        let bb = Array(b.utf8)
+        guard ab.count == bb.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<ab.count {
+            diff |= ab[i] ^ bb[i]
+        }
+        return diff == 0
+    }
+
     private func handle(_ connection: NWConnection) {
         connection.start(queue: queue)
         connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
-            let requestLine = data.flatMap { String(data: $0, encoding: .utf8) }?
-                .components(separatedBy: "\r\n").first ?? ""
+            let rawHeader = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            let requestLine = rawHeader.components(separatedBy: "\r\n").first ?? ""
             let parts = requestLine.split(separator: " ")
             let method = parts.first.map(String.init) ?? "GET"
             let rawPath = parts.dropFirst().first.map(String.init) ?? "/"
             let path = rawPath.split(separator: "?", maxSplits: 1).first.map(String.init) ?? "/"
+
+            guard self.isRequestAuthorized(rawHeader: rawHeader, rawPath: rawPath) else {
+                let denied = Self.httpResponse(
+                    status: "401 Unauthorized",
+                    contentType: "application/json; charset=utf-8",
+                    body: Data("{\"ok\":false,\"error\":\"unauthorized\"}".utf8)
+                )
+                connection.send(content: denied, completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
+                return
+            }
 
             let response: Data
             if method == "POST" && path == "/clear" {
@@ -252,7 +336,7 @@ final class LANLogServer: ObservableObject {
     }
 
     private static func httpResponse(status: String, contentType: String, body: Data) -> Data {
-        let header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+        let header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
         var data = Data(header.utf8)
         data.append(body)
         return data
@@ -318,10 +402,12 @@ final class LANLogServer: ObservableObject {
         stat.textContent=rows.length+' / '+data.length+' 条';
         list.innerHTML=rows.map(x=>`<div class="row ${x.level}"><span class="ts">[${x.timestamp}]</span> <span>[${x.level}]</span> <span class="mod">[${esc(x.module)}]</span> ${esc(x.message)}</div>`).join('')||'<div class="row ts">暂无日志</div>';
       }
-      async function pull(){if(paused)return;try{const r=await fetch('/logs.json',{cache:'no-store'});data=await r.json();render();}catch(e){}}
+      const authToken=new URLSearchParams(location.search).get('token')||'';
+      const authHeaders=authToken?{'Authorization':'Bearer '+authToken}:{};
+      async function pull(){if(paused)return;try{const r=await fetch('/logs.json',{cache:'no-store',headers:authHeaders});if(r.ok){data=await r.json();render();}}catch(e){}}
       q.oninput=render;lv.onchange=render;
       document.getElementById('pause').onclick=e=>{paused=!paused;e.target.textContent=paused?'继续':'暂停';};
-      document.getElementById('clear').onclick=async()=>{await fetch('/clear',{method:'POST'});data=[];render();};
+      document.getElementById('clear').onclick=async()=>{await fetch('/clear',{method:'POST',headers:authHeaders});data=[];render();};
       pull();setInterval(pull,1500);
     </script></body></html>
     """

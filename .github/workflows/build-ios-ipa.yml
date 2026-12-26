@@ -1,9 +1,9 @@
 name: Build iOS IPA
 
 on:
-  push:
-    branches: [ main, master ]
   workflow_dispatch:
+  push:
+    tags: [ 'v*' ]
 
 jobs:
   build-ipa:
@@ -11,6 +11,15 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Inject obfuscated auth endpoint
+        env:
+          AUTH_BASE_URL: ${{ secrets.AUTH_BASE_URL }}
+          OBF_SEED: ${{ secrets.OBF_SEED }}
+        run: |
+          if [ -n "$AUTH_BASE_URL" ]; then
+            python3 tools/gen-obfuscated-strings.py --url "$AUTH_BASE_URL" --app-id "shuttle-seat-ios" --out Sources/Auth/ObfuscatedStrings.swift
+          fi
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -57,16 +66,43 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             build
 
-      - name: Package IPA
+      - name: Static hardening check
         run: |
+          BIN="build/Build/Products/Release-iphoneos/ShuttleSeat.app/ShuttleSeat"
+          echo "Binary size: $(stat -f%z "$BIN") bytes"
+          if strings "$BIN" | grep -qE "ADMIN_SECRET|JWT_SECRET|RELAY_SECRET"; then
+            echo "ERROR: secret identifier leaked in binary"
+            exit 1
+          fi
+          if [ -n "${{ secrets.AUTH_BASE_URL }}" ] && strings "$BIN" | grep -qF "${{ secrets.AUTH_BASE_URL }}"; then
+            echo "ERROR: plain AUTH_BASE_URL leaked in binary"
+            exit 1
+          fi
+
+      - name: Package & encrypt IPA
+        env:
+          IPA_ENC_PASS: ${{ secrets.IPA_ENC_PASS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${IPA_ENC_PASS:-}" ]; then
+            echo "ERROR: IPA_ENC_PASS secret required on public repo to avoid exposing plaintext IPA" >&2
+            exit 1
+          fi
           mkdir -p dist/Payload
           cp -R build/Build/Products/Release-iphoneos/ShuttleSeat.app dist/Payload/
-          cd dist
-          zip -r -q ../ShuttleSeat-unsigned.ipa Payload
+          (cd dist && zip -r -q ../ShuttleSeat-unsigned.ipa Payload)
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -in ShuttleSeat-unsigned.ipa \
+            -out ShuttleSeat-unsigned.ipa.enc \
+            -pass env:IPA_ENC_PASS
+          rm -f ShuttleSeat-unsigned.ipa
+          shasum -a 256 ShuttleSeat-unsigned.ipa.enc > ShuttleSeat-unsigned.ipa.enc.sha256
 
-      - name: Upload IPA artifact
+      - name: Upload encrypted IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ShuttleSeat-iOS-IPA
-          path: ShuttleSeat-unsigned.ipa
-          retention-days: 30
+          name: ShuttleSeat-iOS-IPA-encrypted
+          path: |
+            ShuttleSeat-unsigned.ipa.enc
+            ShuttleSeat-unsigned.ipa.enc.sha256
+          retention-days: 3

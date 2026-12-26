@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct SettingsView: View {
+    @EnvironmentObject private var authStore: AppAuthStore
     @EnvironmentObject private var store: BookingStore
     @EnvironmentObject private var webVPNStore: WebVPNStore
     @EnvironmentObject private var campusEntryStore: CampusEntryStore
@@ -68,6 +69,7 @@ struct SettingsView: View {
                 paymentRelaySection
                 defaultPreferencesSection
                 SettingsLANLogSection()
+                appAuthSection
             }
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("设置")
@@ -127,6 +129,19 @@ struct SettingsView: View {
                 focusedField = nil
                 if editMode.isEditing {
                     editMode = .inactive
+                }
+            }
+        }
+    }
+
+    private var appAuthSection: some View {
+        Section("应用访问") {
+            if let session = authStore.session {
+                LabeledContent("当前账号", value: session.username)
+            }
+            Button("退出登录", role: .destructive) {
+                Task { @MainActor in
+                    await authStore.logout()
                 }
             }
         }

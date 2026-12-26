@@ -52,6 +52,9 @@ struct BookCampusEntryIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard AppAuthStore.isPersistedSessionUnlocked() else {
+            return .result(dialog: "请先打开应用完成登录。")
+        }
         let store = CampusEntryIntentBridge.shared.resolvedStore()
         let requestedName = profileName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let profile: CampusEntryProfile?
@@ -96,6 +99,9 @@ struct CheckCampusEntryStatusIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard AppAuthStore.isPersistedSessionUnlocked() else {
+            return .result(dialog: "请先打开应用完成登录。")
+        }
         let store = CampusEntryIntentBridge.shared.resolvedStore()
         let count = store.todaySuccessfulRecords().count
         return .result(dialog: "今日已有 \(count) 条成功入校预约记录。")
