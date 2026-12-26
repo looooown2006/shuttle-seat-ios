@@ -298,9 +298,11 @@ final class BookingStore: ObservableObject {
               let result = await webVPN.acquireShuttleSSOSession() else { return nil }
         let uid = result.userId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let name = result.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let phone = result.phone?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let matchesUserNo = !uid.isEmpty && uid == account.userNo
         let matchesName = !name.isEmpty && name == account.displayName
-        guard matchesUserNo || matchesName else {
+        let matchesPhone = !phone.isEmpty && phone == account.phone
+        guard matchesUserNo || matchesName || matchesPhone else {
             DebugLog.warn("SHUTTLE", "CAS SSO identity mismatch; keeping existing stored session")
             return nil
         }

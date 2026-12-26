@@ -11,6 +11,7 @@ struct ShuttleSSOSession: Equatable {
     let session: OfficialSession
     let userId: String?
     let displayName: String?
+    let phone: String?
     let casCookieHeader: String
 }
 
@@ -377,7 +378,8 @@ final class CASReauthClient {
         guard OfficialClient.isValidCookieHeader(cookieHeader) else { throw CASReauthError.invalidResponse }
         let userId = ["user_no", "userNo", "username", "userid", "user_id", "id", "gh", "xh"].compactMap { stringValue(user[$0]) }.first
         let name = ["real_name", "realName", "name", "user_name", "xm", "nickname"].compactMap { stringValue(user[$0]) }.first
-        return ShuttleSSOSession(session: OfficialSession(sid: sid, cookie: cookieHeader), userId: userId, displayName: name, casCookieHeader: casCookieHeader)
+        let phone = ["phone", "mobile", "mobile_phone", "tel"].compactMap { stringValue(user[$0]) }.first
+        return ShuttleSSOSession(session: OfficialSession(sid: sid, cookie: cookieHeader), userId: userId, displayName: name, phone: phone, casCookieHeader: casCookieHeader)
     }
 
     private static func stringValue(_ value: Any?) -> String? {
