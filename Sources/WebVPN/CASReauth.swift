@@ -309,7 +309,7 @@ final class CASReauthClient {
 
     static func formEncoded(_ fields: [String: String]) -> Data {
         var allowed = CharacterSet.urlQueryAllowed
-        allowed.remove(charactersIn: "+&=%#")
+        allowed.remove(charactersIn: "+&=%#/?")
         return fields.sorted { $0.key < $1.key }.map { pair -> String in
             let k = pair.key.addingPercentEncoding(withAllowedCharacters: allowed) ?? pair.key
             let v = pair.value.addingPercentEncoding(withAllowedCharacters: allowed) ?? pair.value

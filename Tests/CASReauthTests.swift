@@ -44,7 +44,8 @@ final class CASReauthTests: XCTestCase {
         let form = try XCTUnwrap(CASReauthClient.parseLoginForm(html: html, responseURL: base))
         XCTAssertEqual(form.actionURL.host, "cas.bucm.edu.cn")
         XCTAssertEqual(form.actionURL.scheme, "https")
-        XCTAssertTrue(form.actionURL.absoluteString.contains("service=https%3A%2F%2Fwebvpn.bucm.edu.cn"))
+        let query = URLComponents(url: form.actionURL, resolvingAgainstBaseURL: false)?.queryItems
+        XCTAssertEqual(query?.first(where: { $0.name == "service" })?.value, "https://webvpn.bucm.edu.cn/login?cas_login=true")
         XCTAssertEqual(form.fields["lt"], "LT-123-cas")
         XCTAssertEqual(form.fields["execution"], "e1s1")
         XCTAssertEqual(form.fields["_eventId"], "submit")
