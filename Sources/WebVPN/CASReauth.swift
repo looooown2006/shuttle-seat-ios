@@ -166,8 +166,8 @@ final class CASReauthClient {
         }
         var fields = form.fields
         fields["rsa"] = rsa
-        fields["ul"] = String(credential.username.count)
-        fields["pl"] = String(credential.password.count)
+        fields["ul"] = String(credential.username.utf16.count)
+        fields["pl"] = String(credential.password.utf16.count)
         fields["_eventId"] = fields["_eventId"] ?? "submit"
         var request = URLRequest(url: form.actionURL)
         request.httpMethod = "POST"

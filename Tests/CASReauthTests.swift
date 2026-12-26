@@ -15,7 +15,7 @@ final class CASReauthTests: XCTestCase {
         )
     }
 
-    func testCASLoginPayloadHandlesUnicodePasswordLikeWebsite() {
+    func testCASLoginPayloadMatchesSecondKnownVector() {
         let vector = CASLoginCrypto.encryptedLoginPayload(
             username: "20240001",
             password: "P@ssw0rd",
