@@ -797,7 +797,12 @@ final class BookingStore: ObservableObject {
 
     func handleBecomeActive() {
         updateIdleTimer()
-        Task { await tick() }
+        Task {
+            // Refresh expired shuttle sids when the app returns to the foreground,
+            // even when no scheduled plan exists yet.
+            await healExpiredShuttleSessionsIfNeeded(now: Date())
+            await tick()
+        }
     }
 
     func tick() async {

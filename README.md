@@ -15,13 +15,13 @@
 
 ## 统一认证与核心模块
 
-- **WebVPN 统一认证**（`Sources/WebVPN/`）：支持 CAS 微信/企业微信扫码登录与隔离 `WKWebView` 网页登录，会话加密存入 Keychain，前台每 5 分钟自动保活刷新。
+- **WebVPN 统一认证**（`Sources/WebVPN/`）：支持 CAS 微信/企业微信扫码登录与隔离 `WKWebView` 网页登录，会话加密存入 Keychain，前台每 5 分钟自动保活刷新。扫码登录时同时保存 CAS TGC；`wengine_vpn_ticket` 到期后自动用 TGC 静默换取新票据（无需再扫码），图书馆 `ic-cookie` 与入校 `eai-sess` 随新 WebVPN 会话由 Wengine 重新绑定。若 CAS TGC 本身达到绝对 TTL，可在「设置 → CAS 自动重登（免扫码）」加密保存统一身份认证账号密码，自动重新登录 CAS 获取新 TGC。班车 `sid` 到期时使用同一 TGC 通过 CAS 服务票据 + 官方 `web.user.sso_login` 换取新 `sid`，不再需要班车微信扫码；返回身份与原账号绑定信息必须一致才会覆盖保存。
 - **图书馆系统**（`Sources/Library/`）：内置 RSA-1024 + AES-128-CBC（ZeroPadding）官方加密协议、平面图坐标解析、占用冲突检测与同区就近退阶算法。
 - **入校预约与快捷指令**（`Sources/CampusEntry/`）：对接办事大厅入校申请（`app_id=177`），支持直连与 WebVPN 自动回退、防同日同校区重复提交、多套入校资料 Keychain 加密存储；内置 Apple Shortcuts（`AppIntents`）「到达校园自动预约」自动化及 URL Scheme 兜底触发（`shuttleseat://campus-entry/book?campus=和平街`）。
 
 > **iOS 系统限制说明**：存在待执行定时计划（班车发车前抢座或图书馆 00:00 抢座）时，建议开启应用内「后台防熄屏保活」并保持 App 在前台或锁屏前处于激活状态，避免系统挂起进程。
 
-## 测试矩阵（XCTest，共 51 项零网络单元测试）
+## 测试矩阵（XCTest，共 60 项零网络单元测试）
 
 | 测试文件 | 用例数 | 覆盖范围 |
 |---|---|---|
@@ -29,6 +29,7 @@
 | `Tests/WebVPNTests.swift` | 9 | `WebVPNURLRewriter.encryptHost`（HAR 精确向量校验）、`proxyURL` 端口与参数校验、Cookie 合并、可信域名校验、`WebVPNStore` Keychain 存取与登出 |
 | `Tests/LibraryCryptoAndRulesTests.swift` | 9 | `LibraryCrypto`（AES-128-CBC ZeroPadding、HAR RSA-1024 SPKI 公钥加密）、`LibraryOpeningRule`（北京时间前一日 `00:00`）、座位坐标解析、时间窗可用性、最近退阶排序 |
 | `Tests/CampusEntryAndLibraryStoreTests.swift` | 8 | `CampusEntryClient` 表单与 Multipart 构建、多档案 Keychain 隔离（不落盘 PII）、同日防重复、`shuttleseat://` 深链解析、`LibraryClient` HTTP 日期/可重试冲突判定、`LibraryStore` 定时计划与保活联动 |
+| `Tests/CASReauthTests.swift` | 9 | CAS 登录表单 DES 加密向量、登录页解析、班车 SSO `sid` 响应解析与表单编码 |
 
 ## 在 Windows 上零 Mac 云端打包 `.ipa`（GitHub Actions）
 

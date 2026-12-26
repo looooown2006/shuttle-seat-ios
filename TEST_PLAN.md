@@ -3,12 +3,12 @@
 ## 概览
 
 - **测试框架**：XCTest（iOS 16.0+，Swift 5.0）
-- **当前状态**：4 个 XCTest 测试文件，共 **51 项零网络单元测试**，全部通过 `VaultStorage`、`MockURLProtocol` 与临时目录隔离，不触及真实 Keychain、用户数据或线上校园接口。
+- **当前状态**：5 个 XCTest 测试文件，共 **60 项零网络单元测试**，全部通过 `VaultStorage`、`MockURLProtocol` 与临时目录隔离，不触及真实 Keychain、用户数据或线上校园接口。
 - **CI 门禁**：`.github/workflows/build-ios-ipa.yml` 在每次构建 IPA 前自动执行 `xcodegen generate` 与 iOS Simulator `xcodebuild test`（`-scheme ShuttleSeat`）。
 
 ---
 
-## 单元测试矩阵（51 Tests）
+## 单元测试矩阵（60 Tests）
 
 ### 1. `Tests/ShuttleSeatTests.swift`（25 Tests）
 覆盖班车核心协议、调度、安全边界与支付交接：
@@ -51,6 +51,13 @@
 - `testLibraryClientParseHTTPDate`
 - `testLibraryErrorIsRetryableSeatConflict`
 - `testLibraryStoreScheduleCancelKeepAliveAndPersistence`（验证 `hasPendingScheduledPlan` 与 `onKeepAliveDemandChanged` 联动及持久化隔离）
+
+### 5. `Tests/CASReauthTests.swift`（9 Tests）
+覆盖无扫码自动重登基础：
+- CAS 登录页 DES `strEnc` 两组官方向量（`username + password + lt`，key `1/2/3`）
+- CAS 登录表单 `action` / `lt` / `execution` / `_eventId` 解析、HTML 实体解码与拒绝外部提交地址
+- 班车 `web.user.sso_login` 响应：`body.sid`、`Set-Cookie: sid=...` 回退、`user_no` / 姓名身份字段、非 0 code 拒绝
+- `application/x-www-form-urlencoded` 保留字符编码
 
 ---
 
