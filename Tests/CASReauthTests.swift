@@ -116,4 +116,74 @@ final class CASReauthTests: XCTestCase {
         XCTAssertTrue(encoded.contains("ticket=ST-1%2Ba%2Fb%3Dc"))
         XCTAssertTrue(encoded.contains("service=web.user.sso_login"))
     }
+
+    func testExtractTicketFromQueryAndFragment() {
+        let queryURL = URL(string: "https://zhhq.bucm.edu.cn/wx/?ticket=ST-QUERY-123#/basicSsoCb")!
+        XCTAssertEqual(CASReauthClient.extractTicket(from: queryURL), "ST-QUERY-123")
+
+        let fragmentURL = URL(string: "https://zhhq.bucm.edu.cn/wx/#/basicSsoCb?ticket=ST-FRAG-456&foo=bar")!
+        XCTAssertEqual(CASReauthClient.extractTicket(from: fragmentURL), "ST-FRAG-456")
+
+        let missingURL = URL(string: "https://zhhq.bucm.edu.cn/wx/#/basicSsoCb")!
+        XCTAssertNil(CASReauthClient.extractTicket(from: missingURL))
+    }
+
+    func testShuttleSSOResponseAcceptsStringZeroAndBodyFallbackAndRejectsBool() throws {
+        let url = URL(string: "https://zhhq.bucm.edu.cn/wx/api/gateway")!
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+
+        let okData = try JSONSerialization.data(withJSONObject: [
+            "code": "0",
+            "body": [
+                "sid": "str-code-sid",
+                "mobile_phone": "+86 138-0013-8000",
+                "real_name": "Alice"
+            ]
+        ])
+        let session = try CASReauthClient.parseShuttleSSOResponse(data: okData, response: response, casCookieHeader: "")
+        XCTAssertEqual(session.session.sid, "str-code-sid")
+        XCTAssertEqual(session.phone, "+86 138-0013-8000")
+        XCTAssertEqual(session.displayName, "Alice")
+
+        let boolData = try JSONSerialization.data(withJSONObject: [
+            "code": false,
+            "body": ["sid": "should-fail-sid"]
+        ])
+        XCTAssertThrowsError(try CASReauthClient.parseShuttleSSOResponse(data: boolData, response: response, casCookieHeader: ""))
+    }
+
+    func testMatchesCASIdentityHandlesNormalizedPhoneAndPreventsNameCollision() {
+        XCTAssertTrue(BookingStore.matchesCASIdentity(
+            accountUserNo: "20240001",
+            accountDisplayName: "Alice",
+            accountPhone: "13800138000",
+            ssoUserId: "99999",
+            ssoDisplayName: "Other",
+            ssoPhone: "+86 138-0013-8000"
+        ))
+        XCTAssertFalse(BookingStore.matchesCASIdentity(
+            accountUserNo: "20240001",
+            accountDisplayName: "Alice",
+            accountPhone: "13800138000",
+            ssoUserId: "20240002",
+            ssoDisplayName: "Alice",
+            ssoPhone: "13900139000"
+        ))
+        XCTAssertFalse(BookingStore.matchesCASIdentity(
+            accountUserNo: "20240001",
+            accountDisplayName: "Alice",
+            accountPhone: "138****8000",
+            ssoUserId: "20240002",
+            ssoDisplayName: "Alice",
+            ssoPhone: "138****8000"
+        ))
+        XCTAssertTrue(BookingStore.matchesCASIdentity(
+            accountUserNo: "20240001",
+            accountDisplayName: "Alice",
+            accountPhone: "",
+            ssoUserId: nil,
+            ssoDisplayName: "Alice",
+            ssoPhone: nil
+        ))
+    }
 }

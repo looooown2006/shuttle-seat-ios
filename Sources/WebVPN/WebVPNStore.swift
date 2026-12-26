@@ -323,8 +323,9 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
             // encrypted CAS credential) instead of dropping straight to QR login.
             setNotice("WebVPN 会话已过期，正在自动重登…")
             let cas = CASReauthClient()
-            if let renewed = await cas.renewWebVPNSession(existing: session, credential: casCredential),
-               sessionRevision == revision, !Task.isCancelled {
+            switch await cas.renewWebVPNSessionResult(existing: session, credential: casCredential) {
+            case .renewed(let renewed):
+                guard sessionRevision == revision, !Task.isCancelled else { return false }
                 do {
                     try vault.save(renewed, key: Self.webVPNSessionKey)
                     invalidateHealthCheck()
@@ -336,14 +337,20 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
                     setNotice("WebVPN 会话保存失败，请重试", error: true)
                     return false
                 }
+            case .networkError:
+                guard sessionRevision == revision, !Task.isCancelled else { return false }
+                lastRefreshFailedDueToNetwork = true
+                setNotice("WebVPN 自动续期暂未完成，请检查网络后重试", error: true)
+                return false
+            case .failed:
+                guard sessionRevision == revision, !Task.isCancelled else { return false }
+                vault.delete(key: Self.webVPNSessionKey)
+                invalidateSessionWork()
+                webVPNSession = nil
+                webVPNHealth = .warning("WebVPN 登录已过期")
+                setNotice("WebVPN 登录已过期，请重新扫码登录", error: true)
+                return false
             }
-            guard sessionRevision == revision, !Task.isCancelled else { return false }
-            vault.delete(key: Self.webVPNSessionKey)
-            invalidateSessionWork()
-            webVPNSession = nil
-            webVPNHealth = .warning("WebVPN 登录已过期")
-            setNotice("WebVPN 登录已过期，请重新扫码登录", error: true)
-            return false
         case .networkError:
             lastRefreshFailedDueToNetwork = true
             setNotice("WebVPN 会话校验暂未完成，请稍后重试", error: true)

@@ -89,22 +89,44 @@ final class CASReauthClient {
         trustedHosts.contains(host.lowercased())
     }
 
+    enum RenewResult {
+        case renewed(WebVPNSession)
+        case failed
+        case networkError
+    }
+
     /// Renew the WebVPN session from the saved CAS TGC, or by a fresh CAS
     /// password login when the TGC has expired and credentials were saved.
     func renewWebVPNSession(existing: WebVPNSession, credential: CASAutoLoginCredential?) async -> WebVPNSession? {
-        guard let outcome = await casLogin(service: Self.webVPNService,
-                                           seedCASHeader: existing.casCookieHeader,
-                                           credential: credential),
-              !outcome.webVPNCookieHeader.isEmpty else { return nil }
-        guard let info = try? await WebVPNClient().fetchUserInfo(cookieHeader: outcome.webVPNCookieHeader) else {
-            return nil
+        if case .renewed(let updated) = await renewWebVPNSessionResult(existing: existing, credential: credential) {
+            return updated
         }
-        var updated = existing
-        updated.cookieHeader = outcome.webVPNCookieHeader
-        updated.username = info.username
-        updated.lastRefreshedAt = Date()
-        if !outcome.casCookieHeader.isEmpty { updated.casCookieHeader = outcome.casCookieHeader }
-        return updated
+        return nil
+    }
+
+    func renewWebVPNSessionResult(existing: WebVPNSession, credential: CASAutoLoginCredential?) async -> RenewResult {
+        let casResult = await casLoginResult(service: Self.webVPNService,
+                                             seedCASHeader: existing.casCookieHeader,
+                                             credential: credential)
+        guard case .success(let outcome) = casResult else {
+            if case .networkError = casResult { return .networkError }
+            return .failed
+        }
+        guard !outcome.webVPNCookieHeader.isEmpty else { return .failed }
+        do {
+            let info = try await WebVPNClient().fetchUserInfo(cookieHeader: outcome.webVPNCookieHeader)
+            var updated = existing
+            updated.cookieHeader = outcome.webVPNCookieHeader
+            updated.username = info.username
+            updated.lastRefreshedAt = Date()
+            if !outcome.casCookieHeader.isEmpty { updated.casCookieHeader = outcome.casCookieHeader }
+            return .renewed(updated)
+        } catch let error as URLError {
+            _ = error
+            return .networkError
+        } catch {
+            return .failed
+        }
     }
 
     /// Get a fresh shuttle `sid` without the shuttle WeChat QR page: CAS issues a
@@ -114,23 +136,68 @@ final class CASReauthClient {
         guard let outcome = await casLogin(service: Self.shuttleSSOService,
                                            seedCASHeader: existingCASHeader,
                                            credential: credential),
-              let components = URLComponents(url: outcome.finalURL, resolvingAgainstBaseURL: false),
-              let ticket = components.queryItems?.first(where: { $0.name == "ticket" })?.value,
-              !ticket.isEmpty else { return nil }
+              let ticket = Self.extractTicket(from: outcome.finalURL) else { return nil }
         return try? await exchangeShuttleTicket(ticket: ticket,
                                                 serviceURL: Self.shuttleSSOService,
                                                 casCookieHeader: outcome.casCookieHeader)
     }
 
+    static func extractTicket(from url: URL) -> String? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        if let ticket = components.queryItems?.first(where: { $0.name == "ticket" })?.value,
+           !ticket.isEmpty {
+            return ticket
+        }
+        if let fragment = components.fragment,
+           let qIndex = fragment.firstIndex(of: "?") {
+            var fragmentComponents = URLComponents()
+            fragmentComponents.percentEncodedQuery = String(fragment[fragment.index(after: qIndex)...])
+            if let ticket = fragmentComponents.queryItems?.first(where: { $0.name == "ticket" })?.value,
+               !ticket.isEmpty {
+                return ticket
+            }
+        }
+        return nil
+    }
+
     // MARK: - CAS protocol
 
+    private enum CASLoginResult {
+        case success(LoginOutcome)
+        case failed
+        case networkError
+    }
+
     private func casLogin(service: String, seedCASHeader: String?, credential: CASAutoLoginCredential?) async -> LoginOutcome? {
-        if let seedCASHeader, !seedCASHeader.isEmpty,
-           let outcome = try? await followCASLogin(service: service, seedCASHeader: seedCASHeader) {
+        if case .success(let outcome) = await casLoginResult(service: service, seedCASHeader: seedCASHeader, credential: credential) {
             return outcome
         }
-        guard let credential else { return nil }
-        return try? await passwordLogin(service: service, credential: credential)
+        return nil
+    }
+
+    private func casLoginResult(service: String, seedCASHeader: String?, credential: CASAutoLoginCredential?) async -> CASLoginResult {
+        var sawNetworkError = false
+        if let seedCASHeader, !seedCASHeader.isEmpty {
+            do {
+                if let outcome = try await followCASLogin(service: service, seedCASHeader: seedCASHeader) {
+                    return .success(outcome)
+                }
+            } catch is URLError {
+                sawNetworkError = true
+            } catch {
+                // Fall through to password login when credential is available.
+            }
+        }
+        guard let credential else {
+            return sawNetworkError ? .networkError : .failed
+        }
+        do {
+            return .success(try await passwordLogin(service: service, credential: credential))
+        } catch is URLError {
+            return .networkError
+        } catch {
+            return .failed
+        }
     }
 
     private func followCASLogin(service: String, seedCASHeader: String) async throws -> LoginOutcome? {
@@ -351,7 +418,15 @@ final class CASReauthClient {
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw CASReauthError.invalidResponse
         }
-        guard let rawCode = object["code"] as? NSNumber, rawCode.intValue == 0 else {
+        let codeZero: Bool
+        if let rawCode = object["code"] as? NSNumber {
+            codeZero = CFGetTypeID(rawCode) != CFBooleanGetTypeID() && rawCode.intValue == 0
+        } else if let rawCode = object["code"] as? String {
+            codeZero = rawCode.trimmingCharacters(in: .whitespacesAndNewlines) == "0"
+        } else {
+            codeZero = false
+        }
+        guard codeZero else {
             throw CASReauthError.invalidResponse
         }
         let body = object["body"] as? [String: Any] ?? [:]
@@ -376,9 +451,9 @@ final class CASReauthClient {
         }
         let cookieHeader = pairs.joined(separator: "; ")
         guard OfficialClient.isValidCookieHeader(cookieHeader) else { throw CASReauthError.invalidResponse }
-        let userId = ["user_no", "userNo", "username", "userid", "user_id", "id", "gh", "xh"].compactMap { stringValue(user[$0]) }.first
-        let name = ["real_name", "realName", "name", "user_name", "xm", "nickname"].compactMap { stringValue(user[$0]) }.first
-        let phone = ["phone", "mobile", "mobile_phone", "tel"].compactMap { stringValue(user[$0]) }.first
+        let userId = ["user_no", "userNo", "username", "userid", "user_id", "id", "gh", "xh"].compactMap { stringValue(user[$0]) ?? stringValue(body[$0]) }.first
+        let name = ["real_name", "realName", "name", "user_name", "xm", "nickname"].compactMap { stringValue(user[$0]) ?? stringValue(body[$0]) }.first
+        let phone = ["phone", "mobile", "mobile_phone", "tel"].compactMap { stringValue(user[$0]) ?? stringValue(body[$0]) }.first
         return ShuttleSSOSession(session: OfficialSession(sid: sid, cookie: cookieHeader), userId: userId, displayName: name, phone: phone, casCookieHeader: casCookieHeader)
     }
 

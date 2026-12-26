@@ -236,7 +236,7 @@ final class BookingStore: ObservableObject {
             throw GatewayError("账号 \(slot.rawValue) 未登录")
         }
         let seq = loginSeq[slot] ?? 0
-        let vpnCookie = activeWebVPNCookie
+        var vpnCookie = activeWebVPNCookie
 
         func fetchLive(_ current: OfficialSession) async throws -> AccountRecord {
             try await client.fetchUserInfo(
@@ -254,18 +254,27 @@ final class BookingStore: ObservableObject {
         }
 
         let live: AccountRecord
+        var renewedShuttleSession: OfficialSession?
         do {
             live = try await fetchLive(sess)
         } catch let error as GatewayError where Self.isShuttleAuthExpired(error) {
-            // The shuttle sid has an absolute TTL. Retry through CAS SSO
-            // (`web.user.sso_login`) so a valid TGC/password can mint a new sid
-            // without asking the user to scan the shuttle WeChat QR again.
-            guard let renewed = await acquireShuttleSSOSession(for: existing, existingSession: sess) else {
-                throw error
+            if error.code == "WEBVPN_AUTH_REQUIRED",
+               let authProvider,
+               await authProvider.verifyWebVPNSession() {
+                vpnCookie = activeWebVPNCookie
+                live = try await fetchLive(sess)
+            } else {
+                // The shuttle sid has an absolute TTL. Retry through CAS SSO
+                // (`web.user.sso_login`) so a valid TGC/password can mint a new sid
+                // without asking the user to scan the shuttle WeChat QR again.
+                guard let renewed = await acquireShuttleSSOSession(for: existing, existingSession: sess) else {
+                    throw error
+                }
+                sess = renewed
+                renewedShuttleSession = renewed
+                setNotice("账号 \(slot.rawValue) 会话已过期，正在通过 CAS 自动重登…")
+                live = try await fetchLive(sess)
             }
-            sess = renewed
-            setNotice("账号 \(slot.rawValue) 会话已过期，正在通过 CAS 自动重登…")
-            live = try await fetchLive(sess)
         }
         guard (loginSeq[slot] ?? 0) == seq,
               let idx = accounts.firstIndex(where: { $0.id == existing.id && $0.slot == slot && $0.userNo == existing.userNo }) else {
@@ -276,6 +285,14 @@ final class BookingStore: ObservableObject {
         }
         guard live.userNo == existing.userNo else {
             throw GatewayError("会话对应账号已变更，请重新登录")
+        }
+        if let renewedShuttleSession {
+            do {
+                try keychain.save(renewedShuttleSession, key: "session:\(existing.id)")
+                setNotice("账号 \(slot.rawValue) 已通过 CAS 免扫码自动重登")
+            } catch {
+                DebugLog.error("SHUTTLE", "failed to persist CAS-refreshed shuttle session")
+            }
         }
         accounts[idx].displayName = live.displayName
         accounts[idx].phone = live.phone
@@ -290,37 +307,67 @@ final class BookingStore: ObservableObject {
         return message.contains("会话已过期") || message.contains("请重新登录") || message.lowercased().contains("session expired")
     }
 
+    static func normalizePhone(_ raw: String) -> String {
+        guard !raw.contains("*") else { return "" }
+        let digits = raw.unicodeScalars.filter { CharacterSet.decimalDigits.contains($0) }.map(String.init).joined()
+        if digits.count == 13 && digits.hasPrefix("86") {
+            return String(digits.dropFirst(2))
+        }
+        return digits.count >= 7 ? digits : ""
+    }
+
+    static func matchesCASIdentity(
+        accountUserNo: String,
+        accountDisplayName: String,
+        accountPhone: String,
+        ssoUserId: String?,
+        ssoDisplayName: String?,
+        ssoPhone: String?
+    ) -> Bool {
+        let uid = ssoUserId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let expectedUid = accountUserNo.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !uid.isEmpty && !expectedUid.isEmpty && uid == expectedUid {
+            return true
+        }
+        let phone = normalizePhone(ssoPhone ?? "")
+        let expectedPhone = normalizePhone(accountPhone)
+        if !phone.isEmpty && !expectedPhone.isEmpty && phone == expectedPhone {
+            return true
+        }
+        let name = ssoDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let expectedName = accountDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if uid.isEmpty && !name.isEmpty && !expectedName.isEmpty && name == expectedName {
+            return true
+        }
+        return false
+    }
+
     /// Exchange the saved CAS TGC (or optional saved CAS credential) for a new
-    /// shuttle sid. Refuses to overwrite the account unless the returned identity
-    /// matches the account already bound to this slot.
+    /// shuttle sid. Does not persist to Keychain until caller verifies `live.userNo`.
     private func acquireShuttleSSOSession(for account: AccountRecord, existingSession: OfficialSession) async -> OfficialSession? {
         guard let webVPN = authProvider as? WebVPNStore,
               let result = await webVPN.acquireShuttleSSOSession() else { return nil }
-        let uid = result.userId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let name = result.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let phone = result.phone?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let matchesUserNo = !uid.isEmpty && uid == account.userNo
-        let matchesName = !name.isEmpty && name == account.displayName
-        let matchesPhone = !phone.isEmpty && phone == account.phone
-        guard matchesUserNo || matchesName || matchesPhone else {
+        guard Self.matchesCASIdentity(
+            accountUserNo: account.userNo,
+            accountDisplayName: account.displayName,
+            accountPhone: account.phone,
+            ssoUserId: result.userId,
+            ssoDisplayName: result.displayName,
+            ssoPhone: result.phone
+        ) else {
             DebugLog.warn("SHUTTLE", "CAS SSO identity mismatch; keeping existing stored session")
             return nil
         }
         guard result.session.sid != existingSession.sid || result.session.cookie != existingSession.cookie else { return nil }
-        do {
-            try keychain.save(result.session, key: "session:\(account.id)")
-            setNotice("账号 \(account.slot.rawValue) 已通过 CAS 免扫码自动重登")
-            return result.session
-        } catch {
-            DebugLog.error("SHUTTLE", "failed to persist CAS-refreshed shuttle session")
-            return nil
-        }
+        return result.session
     }
 
     private func healExpiredShuttleSessionsIfNeeded(now: Date) async {
+        let activeSlots = AccountSlot.allCases.filter { account(for: $0) != nil }
+        guard !activeSlots.isEmpty else { return }
         if let last = lastShuttleAutoHealAt, now.timeIntervalSince(last) < Self.shuttleAutoHealCooldown { return }
         lastShuttleAutoHealAt = now
-        for slot in AccountSlot.allCases where account(for: slot) != nil {
+        for slot in activeSlots {
             _ = try? await verifyAccountSession(slot: slot)
         }
     }
