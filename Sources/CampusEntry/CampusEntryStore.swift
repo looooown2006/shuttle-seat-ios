@@ -113,8 +113,8 @@ final class CampusEntryStore: ObservableObject {
         isSyncingProfile = true
         defer { isSyncingProfile = false }
         do {
-            let info = try await withRouteFallback { route, cookie in
-                try await self.client.fetchBaseInfo(route: route, cookieHeader: cookie)
+            let info = try await withRouteFallback { route, cookie, onRefreshed in
+                try await self.client.fetchBaseInfo(route: route, cookieHeader: cookie, onCookiesRefreshed: onRefreshed)
             }
             var profile = defaultProfile ?? CampusEntryProfile()
             let trimmedName = info.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -202,11 +202,12 @@ final class CampusEntryStore: ObservableObject {
         isSubmitting = true
         defer { isSubmitting = false }
         do {
-            return try await withRouteFallback { route, cookie in
+            return try await withRouteFallback { route, cookie, onRefreshed in
                 let sessionId: String
                 do {
                     sessionId = try await self.client.submitApplication(
-                        profile: profile, campuses: targetCampuses, route: route, cookieHeader: cookie, now: now
+                        profile: profile, campuses: targetCampuses, route: route, cookieHeader: cookie,
+                        now: now, onCookiesRefreshed: onRefreshed
                     )
                 } catch let error as CampusEntryError {
                     if case .submissionUnknown(let sessionId) = error {
@@ -336,14 +337,24 @@ final class CampusEntryStore: ObservableObject {
     }
 
     private func withRouteFallback<T>(
-        _ operation: (CampusEntryRoute, String) async throws -> T
+        _ operation: (CampusEntryRoute, String, @escaping (String) -> Void) async throws -> T
     ) async throws -> T {
         let attempts = routeAttempts()
         DebugLog.info("ENTRY-STORE", "withRouteFallback routes=\(attempts.map { "\($0.source):\($0.route.rawValue)" }.joined(separator: ","))")
         for (index, attempt) in attempts.enumerated() {
             try Task.checkCancellation()
+            let persistCookies: (String) -> Void = { [weak self] merged in
+                guard let self else { return }
+                Task { @MainActor in
+                    if attempt.source == "student-webVPN" {
+                        self.authProvider.updateWebVPNCookieIfRefreshed(merged)
+                    } else if attempt.source == "visitor-webVPN" || attempt.source == "visitor-direct" {
+                        self.authProvider.updateVisitorCookieIfRefreshed(merged)
+                    }
+                }
+            }
             do {
-                return try await operation(attempt.route, attempt.cookie)
+                return try await operation(attempt.route, attempt.cookie, persistCookies)
             } catch let error as CampusEntryError {
                 DebugLog.warn("ENTRY-STORE", "route=\(attempt.source) 失败: \(error.localizedDescription)")
                 if attempt.route == .webVPN, attempt.canBootstrapCAS, error == .authenticationRequired {
@@ -360,7 +371,7 @@ final class CampusEntryStore: ObservableObject {
                             authProvider.updateWebVPNCookieIfRefreshed(bootstrapped)
                         }
                         do {
-                            return try await operation(.webVPN, bootstrapped)
+                            return try await operation(.webVPN, bootstrapped, persistCookies)
                         } catch let retryError as CampusEntryError {
                             DebugLog.warn("ENTRY-STORE", "CAS 引导后重试仍失败: \(retryError.localizedDescription)")
                             guard retryError.allowsRouteFallback, index + 1 < attempts.count else { throw retryError }

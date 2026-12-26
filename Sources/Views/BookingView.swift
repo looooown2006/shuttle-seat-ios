@@ -638,12 +638,21 @@ struct BookingView: View {
         let targetRoadSite = selectedRoadSite.isEmpty ? nil : selectedRoadSite
 
         do {
+            let vpnCookie = store.activeWebVPNCookie
             let res = try await store.client.fetchRoutes(
                 session: session,
                 date: targetDate,
                 startSite: targetStartSite,
                 departTime: targetDepartTime,
-                roadSite: targetRoadSite
+                roadSite: targetRoadSite,
+                viaWebVPN: vpnCookie != nil,
+                webVPNCookieHeader: vpnCookie,
+                onWebVPNCookiesRefreshed: { merged in
+                    Task { @MainActor in store.updateWebVPNCookieIfRefreshed(merged) }
+                },
+                onOfficialCookiesRefreshed: { merged in
+                    Task { @MainActor in store.saveOfficialCookieIfRefreshed(accountId: selectedAccountAId, newCookieHeader: merged) }
+                }
             )
             guard currentSeq == routeRequestSeq else { return }
             let previousRouteId = selectedRouteId
@@ -691,6 +700,7 @@ struct BookingView: View {
         defer { seatLoadingCount = max(0, seatLoadingCount - 1) }
 
         do {
+            let vpnCookie = store.activeWebVPNCookie
             let loaded = try await store.client.fetchSeats(
                 session: session,
                 vehicleId: route.vehicleId,
@@ -698,7 +708,15 @@ struct BookingView: View {
                 shiftDirection: route.shiftDirection,
                 date: route.date,
                 startSiteId: route.startSiteId,
-                endSiteId: route.endSiteId
+                endSiteId: route.endSiteId,
+                viaWebVPN: vpnCookie != nil,
+                webVPNCookieHeader: vpnCookie,
+                onWebVPNCookiesRefreshed: { merged in
+                    Task { @MainActor in store.updateWebVPNCookieIfRefreshed(merged) }
+                },
+                onOfficialCookiesRefreshed: { merged in
+                    Task { @MainActor in store.saveOfficialCookieIfRefreshed(accountId: selectedAccountAId, newCookieHeader: merged) }
+                }
             )
             guard currentSeq == seatRequestSeq else { return }
             seats = loaded

@@ -3,10 +3,12 @@ import WebKit
 
 struct WebLoginSheet: View {
     let slot: AccountSlot
+    let webVPNCookie: String?
     let onSessionCaptured: (OfficialSession) -> Void
     @Environment(\.dismiss) private var dismiss
 
     @State private var useManual = false
+    @State private var viaWebVPN: Bool
     @State private var manualCookie = ""
     @State private var manualError: String?
     @State private var reloadSeq = 0
@@ -14,6 +16,32 @@ struct WebLoginSheet: View {
     @State private var loadProgress: Double = 0
     @State private var loadError: String?
     @FocusState private var isManualCookieFocused: Bool
+
+    init(
+        slot: AccountSlot,
+        webVPNCookie: String? = nil,
+        onSessionCaptured: @escaping (OfficialSession) -> Void
+    ) {
+        self.slot = slot
+        self.webVPNCookie = webVPNCookie
+        self.onSessionCaptured = onSessionCaptured
+        let normalized = WebVPNClient.normalizeCookieHeader(webVPNCookie ?? "")
+        self._viaWebVPN = State(initialValue: !normalized.isEmpty)
+    }
+
+    private var hasWebVPNCookie: Bool {
+        !WebVPNClient.normalizeCookieHeader(webVPNCookie ?? "").isEmpty
+    }
+
+    private var targetLoginURL: URL {
+        if viaWebVPN,
+           hasWebVPNCookie,
+           let base = WebVPNURLRewriter.proxyURL(host: WebVPNTargetHost.shuttle.rawValue, path: "/wx/"),
+           let url = URL(string: base.absoluteString + "#/busHome?app_id=22") {
+            return url
+        }
+        return OfficialClient.loginURL
+    }
 
     var body: some View {
         NavigationStack {
@@ -26,6 +54,29 @@ struct WebLoginSheet: View {
                 .padding(.horizontal)
                 .padding(.top, 10)
                 .padding(.bottom, 8)
+
+                if !useManual && hasWebVPNCookie {
+                    HStack(spacing: 8) {
+                        Text("访问通道")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Picker("访问通道", selection: $viaWebVPN) {
+                            Text("WebVPN").tag(true)
+                            Text("直连").tag(false)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 180)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal)
+                    .padding(.bottom, 8)
+                    .onChange(of: viaWebVPN) { _ in
+                        loadError = nil
+                        isLoadingPage = true
+                        loadProgress = 0
+                        reloadSeq += 1
+                    }
+                }
 
                 if useManual {
                     manualLoginForm
@@ -100,6 +151,9 @@ struct WebLoginSheet: View {
             }
 
             IsolatedOfficialLoginWebView(
+                targetURL: targetLoginURL,
+                viaWebVPN: viaWebVPN && hasWebVPNCookie,
+                webVPNCookie: webVPNCookie,
                 reloadSeq: reloadSeq,
                 onLoadingChanged: { loading in
                     isLoadingPage = loading
@@ -171,6 +225,9 @@ struct WebLoginSheet: View {
 private struct IsolatedOfficialLoginWebView: UIViewRepresentable {
     private static let desktopUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
+    let targetURL: URL
+    let viaWebVPN: Bool
+    let webVPNCookie: String?
     let reloadSeq: Int
     let onLoadingChanged: (Bool) -> Void
     let onProgressChanged: (Double) -> Void
@@ -179,6 +236,8 @@ private struct IsolatedOfficialLoginWebView: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
+            targetURL: targetURL,
+            viaWebVPN: viaWebVPN,
             onLoadingChanged: onLoadingChanged,
             onProgressChanged: onProgressChanged,
             onLoadError: onLoadError,
@@ -211,18 +270,32 @@ private struct IsolatedOfficialLoginWebView: UIViewRepresentable {
         context.coordinator.lastReloadSeq = reloadSeq
         context.coordinator.observeProgress(of: webView)
         context.coordinator.startPolling(webView: webView)
-        webView.load(URLRequest(url: OfficialClient.loginURL))
+        if viaWebVPN, let rawCookie = webVPNCookie {
+            let cookies = WebLoginHostGuard.makeHTTPCookies(from: rawCookie, domain: "webvpn.bucm.edu.cn")
+            let group = DispatchGroup()
+            for cookie in cookies {
+                group.enter()
+                config.websiteDataStore.httpCookieStore.setCookie(cookie) { group.leave() }
+            }
+            group.notify(queue: .main) {
+                webView.load(URLRequest(url: targetURL))
+            }
+        } else {
+            webView.load(URLRequest(url: targetURL))
+        }
         return webView
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.targetURL = targetURL
+        context.coordinator.viaWebVPN = viaWebVPN
         context.coordinator.onLoadingChanged = onLoadingChanged
         context.coordinator.onProgressChanged = onProgressChanged
         context.coordinator.onLoadError = onLoadError
         context.coordinator.onCaptured = onCaptured
         if context.coordinator.lastReloadSeq != reloadSeq {
             context.coordinator.lastReloadSeq = reloadSeq
-            uiView.load(URLRequest(url: OfficialClient.loginURL))
+            uiView.load(URLRequest(url: targetURL))
         }
     }
 
@@ -234,6 +307,8 @@ private struct IsolatedOfficialLoginWebView: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        var targetURL: URL
+        var viaWebVPN: Bool
         var onLoadingChanged: (Bool) -> Void
         var onProgressChanged: (Double) -> Void
         var onLoadError: (String?) -> Void
@@ -245,11 +320,15 @@ private struct IsolatedOfficialLoginWebView: UIViewRepresentable {
         var lastReloadSeq = 0
 
         init(
+            targetURL: URL,
+            viaWebVPN: Bool,
             onLoadingChanged: @escaping (Bool) -> Void,
             onProgressChanged: @escaping (Double) -> Void,
             onLoadError: @escaping (String?) -> Void,
             onCaptured: @escaping (OfficialSession) -> Void
         ) {
+            self.targetURL = targetURL
+            self.viaWebVPN = viaWebVPN
             self.onLoadingChanged = onLoadingChanged
             self.onProgressChanged = onProgressChanged
             self.onLoadError = onLoadError
@@ -326,7 +405,7 @@ private struct IsolatedOfficialLoginWebView: UIViewRepresentable {
             if webView.url != nil {
                 webView.reload()
             } else {
-                webView.load(URLRequest(url: OfficialClient.loginURL))
+                webView.load(URLRequest(url: targetURL))
             }
         }
 
@@ -412,6 +491,9 @@ private struct IsolatedOfficialLoginWebView: UIViewRepresentable {
                 let official = cookies.filter { cookie in
                     let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
                     let notExpired = cookie.expiresDate.map { $0 > now } ?? true
+                    if self.viaWebVPN {
+                        return (domain == "zhhq.bucm.edu.cn" || domain == "webvpn.bucm.edu.cn") && notExpired
+                    }
                     return domain == "zhhq.bucm.edu.cn" && notExpired
                 }
                 var map: [String: String] = [:]

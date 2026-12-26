@@ -197,27 +197,86 @@ final class OfficialClient {
         return true
     }
 
-    func gateway(session auth: OfficialSession, service: String, params: [String: String] = [:], mutating: Bool = false) async throws -> Any {
-        guard Self.isValidSid(auth.sid), Self.isValidCookieHeader(auth.cookie) else {
-            throw GatewayError("官方会话 Cookie 或 sid 无效，请重新登录")
-        }
-        var components = URLComponents(string: Self.baseURLString + Self.gatewayPath)!
+    static func gatewayURL(
+        viaWebVPN: Bool,
+        service: String,
+        sid: String,
+        params: [String: String] = [:]
+    ) throws -> URL {
         var queryItems = [
             URLQueryItem(name: "service", value: service),
-            URLQueryItem(name: "sid", value: auth.sid)
+            URLQueryItem(name: "sid", value: sid)
         ]
         for (key, value) in params.sorted(by: { $0.key < $1.key }) {
             queryItems.append(URLQueryItem(name: key, value: value))
         }
-        components.queryItems = queryItems
+        var queryBuilder = URLComponents()
+        queryBuilder.queryItems = queryItems
         // URLComponents leaves '+' unencoded; encode as %2B so base64 sid/params are not decoded as spaces.
-        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        let encodedQuery = queryBuilder.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B") ?? ""
+        if viaWebVPN {
+            guard let url = WebVPNURLRewriter.proxyURL(
+                host: WebVPNTargetHost.shuttle.rawValue,
+                path: Self.gatewayPath,
+                query: encodedQuery
+            ) else {
+                throw GatewayError("WebVPN 班车网关地址构造失败")
+            }
+            return url
+        }
+        var components = URLComponents(string: Self.baseURLString + Self.gatewayPath)!
+        components.percentEncodedQuery = encodedQuery
         guard let url = components.url else { throw GatewayError("官方网关地址构造失败") }
+        return url
+    }
+
+    static func composeCookieHeader(
+        officialCookie: String,
+        webVPNCookie: String?,
+        viaWebVPN: Bool
+    ) -> String {
+        guard viaWebVPN,
+              let webVPNCookie = webVPNCookie else {
+            return officialCookie
+        }
+        let normalizedVPN = WebVPNClient.normalizeCookieHeader(webVPNCookie)
+        guard !normalizedVPN.isEmpty else { return officialCookie }
+        return WebVPNClient.normalizeCookieHeader("\(normalizedVPN); \(officialCookie)")
+    }
+
+    func gateway(
+        session auth: OfficialSession,
+        service: String,
+        params: [String: String] = [:],
+        mutating: Bool = false,
+        viaWebVPN: Bool = false,
+        webVPNCookieHeader: String? = nil,
+        onWebVPNCookiesRefreshed: ((String) -> Void)? = nil,
+        onOfficialCookiesRefreshed: ((String) -> Void)? = nil
+    ) async throws -> Any {
+        guard Self.isValidSid(auth.sid), Self.isValidCookieHeader(auth.cookie) else {
+            throw GatewayError("官方会话 Cookie 或 sid 无效，请重新登录")
+        }
+        let normalizedVPN = webVPNCookieHeader.map { WebVPNClient.normalizeCookieHeader($0) }
+        let useWebVPN = viaWebVPN && !(normalizedVPN ?? "").isEmpty
+        if viaWebVPN && !useWebVPN {
+            throw GatewayError("校内 WebVPN 会话缺失或已失效，请重新登录 WebVPN", code: "WEBVPN_AUTH_REQUIRED", retryable: false, resultUnknown: false)
+        }
+        let url = try Self.gatewayURL(viaWebVPN: useWebVPN, service: service, sid: auth.sid, params: params)
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        request.setValue(auth.cookie, forHTTPHeaderField: "Cookie")
+        let cookieHeader = Self.composeCookieHeader(
+            officialCookie: auth.cookie,
+            webVPNCookie: normalizedVPN,
+            viaWebVPN: useWebVPN
+        )
+        request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         request.setValue("com.shuttleseat.app", forHTTPHeaderField: "X-Requested-With")
+        if useWebVPN,
+           let refererURL = WebVPNURLRewriter.proxyURL(host: WebVPNTargetHost.shuttle.rawValue, path: "/wx/") {
+            request.setValue(refererURL.absoluteString, forHTTPHeaderField: "Referer")
+        }
 
         let data: Data
         let response: URLResponse
@@ -226,6 +285,7 @@ final class OfficialClient {
         } catch {
             let nsError = error as NSError
             let timedOut = nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorTimedOut
+            DebugLog.warn("SHUTTLE", "gateway \(service) route=\(useWebVPN ? "webVPN" : "direct") error=\(nsError.code)")
             throw GatewayError(
                 timedOut ? "官方接口请求超时" : "官方接口网络请求失败：\(error.localizedDescription)",
                 code: timedOut ? "GATEWAY_TIMEOUT" : "GATEWAY_NETWORK_ERROR",
@@ -237,8 +297,37 @@ final class OfficialClient {
         guard let http = response as? HTTPURLResponse else {
             throw GatewayError("无效的 HTTP 响应", resultUnknown: mutating)
         }
+        let setCookieHeaders = WebVPNClient.extractSetCookieHeaders(from: http)
+        if !setCookieHeaders.isEmpty,
+           let responseHost = http.url?.host?.lowercased(),
+           responseHost == url.host?.lowercased() {
+            if useWebVPN, let vpnBase = normalizedVPN, let onWebVPNCookiesRefreshed {
+                let mergedVPN = WebVPNClient.mergeCookies(existing: vpnBase, setCookieHeaders: setCookieHeaders)
+                if !mergedVPN.isEmpty, mergedVPN != vpnBase {
+                    onWebVPNCookiesRefreshed(mergedVPN)
+                }
+            } else if !useWebVPN, let onOfficialCookiesRefreshed {
+                let mergedOfficial = WebVPNClient.mergeCookies(existing: auth.cookie, setCookieHeaders: setCookieHeaders)
+                if !mergedOfficial.isEmpty, mergedOfficial != auth.cookie {
+                    onOfficialCookiesRefreshed(mergedOfficial)
+                }
+            }
+        }
+        if let finalURL = http.url {
+            let finalPath = finalURL.path.lowercased()
+            if finalPath.contains("/login") || finalPath.contains("/cas/") {
+                DebugLog.warn("SHUTTLE", "gateway \(service) route=\(useWebVPN ? "webVPN" : "direct") redirected-to-login")
+                throw GatewayError(
+                    useWebVPN ? "WebVPN 或班车会话已过期，请重新登录" : "官方会话已过期，请重新登录",
+                    code: "AUTH_EXPIRED",
+                    retryable: false,
+                    resultUnknown: mutating
+                )
+            }
+        }
         if !(200...299).contains(http.statusCode) {
             let transient = http.statusCode == 408 || http.statusCode == 429 || http.statusCode >= 500
+            DebugLog.warn("SHUTTLE", "gateway \(service) route=\(useWebVPN ? "webVPN" : "direct") http=\(http.statusCode)")
             throw GatewayError("官方接口 HTTP \(http.statusCode)", retryable: !mutating && transient, resultUnknown: mutating && transient)
         }
 
@@ -246,6 +335,7 @@ final class OfficialClient {
         let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             if rawText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") || contentType.contains("text/html") {
+                DebugLog.warn("SHUTTLE", "gateway \(service) route=\(useWebVPN ? "webVPN" : "direct") html-response")
                 throw GatewayError("官方网关返回了 HTML 登录页，会话已过期，请重新登录", resultUnknown: mutating)
             }
             throw GatewayError("官方接口响应不是有效 JSON", resultUnknown: mutating)
@@ -256,6 +346,7 @@ final class OfficialClient {
         }
         if code != 0 {
             let message = stringValue(json["message"]) ?? stringValue(json["msg"]) ?? stringValue(json["error"]) ?? "官方接口错误 \(code)"
+            DebugLog.warn("SHUTTLE", "gateway \(service) route=\(useWebVPN ? "webVPN" : "direct") code=\(code)")
             throw GatewayError(message, code: String(code), retryable: false, resultUnknown: false)
         }
         guard let body = json["body"], !(mutating && body is NSNull) else {
@@ -394,8 +485,22 @@ final class OfficialClient {
         }
     }
 
-    func fetchUserInfo(session auth: OfficialSession, slot: AccountSlot) async throws -> AccountRecord {
-        let body = try await gateway(session: auth, service: "web.whimbrel.usns.user.info")
+    func fetchUserInfo(
+        session auth: OfficialSession,
+        slot: AccountSlot,
+        viaWebVPN: Bool = false,
+        webVPNCookieHeader: String? = nil,
+        onWebVPNCookiesRefreshed: ((String) -> Void)? = nil,
+        onOfficialCookiesRefreshed: ((String) -> Void)? = nil
+    ) async throws -> AccountRecord {
+        let body = try await gateway(
+            session: auth,
+            service: "web.whimbrel.usns.user.info",
+            viaWebVPN: viaWebVPN,
+            webVPNCookieHeader: webVPNCookieHeader,
+            onWebVPNCookiesRefreshed: onWebVPNCookiesRefreshed,
+            onOfficialCookiesRefreshed: onOfficialCookiesRefreshed
+        )
         guard let dict = body as? [String: Any] else { throw GatewayError("用户信息格式异常") }
         let userNo = stringValue(dict["user_no"]) ?? stringValue(dict["userNo"]) ?? ""
         guard !userNo.isEmpty else { throw GatewayError("官方登录已完成，但未返回 user_no") }
@@ -411,40 +516,82 @@ final class OfficialClient {
         )
     }
 
-    func fetchRoutes(session auth: OfficialSession, date: String, startSite: String? = nil, departTime: String? = nil, roadSite: String? = nil) async throws -> RouteQueryResult {
-        let startsBody = try await gateway(session: auth, service: "web.whimbrel.usns.reservation.vehicle.get_start_site_list", params: ["shift_date": date])
+    func fetchRoutes(
+        session auth: OfficialSession,
+        date: String,
+        startSite: String? = nil,
+        departTime: String? = nil,
+        roadSite: String? = nil,
+        viaWebVPN: Bool = false,
+        webVPNCookieHeader: String? = nil,
+        onWebVPNCookiesRefreshed: ((String) -> Void)? = nil,
+        onOfficialCookiesRefreshed: ((String) -> Void)? = nil
+    ) async throws -> RouteQueryResult {
+        let startsBody = try await gateway(
+            session: auth,
+            service: "web.whimbrel.usns.reservation.vehicle.get_start_site_list",
+            params: ["shift_date": date],
+            viaWebVPN: viaWebVPN,
+            webVPNCookieHeader: webVPNCookieHeader,
+            onWebVPNCookiesRefreshed: onWebVPNCookiesRefreshed,
+            onOfficialCookiesRefreshed: onOfficialCookiesRefreshed
+        )
         let startSites = stringArray(startsBody)
         let selectedStart = (startSite.flatMap { startSites.contains($0) ? $0 : nil }) ?? startSites.first ?? ""
         if selectedStart.isEmpty {
             return RouteQueryResult(startSites: startSites, departureTimes: [], roadSites: [], selectedStartSite: "", selectedDepartureTime: "", selectedRoadSite: "", routes: [])
         }
 
-        let timeBody = try await gateway(session: auth, service: "web.whimbrel.usns.reservation.vehicle.get_shift_leave_time", params: [
-            "shift_date": date,
-            "start_site": selectedStart
-        ])
+        let timeBody = try await gateway(
+            session: auth,
+            service: "web.whimbrel.usns.reservation.vehicle.get_shift_leave_time",
+            params: [
+                "shift_date": date,
+                "start_site": selectedStart
+            ],
+            viaWebVPN: viaWebVPN,
+            webVPNCookieHeader: webVPNCookieHeader,
+            onWebVPNCookiesRefreshed: onWebVPNCookiesRefreshed,
+            onOfficialCookiesRefreshed: onOfficialCookiesRefreshed
+        )
         let departureTimes = stringArray((timeBody as? [String: Any])?["shift_leave_time_list"])
         let selectedDepart = (departTime.flatMap { departureTimes.contains($0) ? $0 : nil }) ?? departureTimes.first ?? ""
         if selectedDepart.isEmpty {
             return RouteQueryResult(startSites: startSites, departureTimes: departureTimes, roadSites: [], selectedStartSite: selectedStart, selectedDepartureTime: "", selectedRoadSite: "", routes: [])
         }
 
-        let roadsBody = try await gateway(session: auth, service: "web.whimbrel.usns.reservation.vehicle.get_road_site_list", params: [
-            "shift_date": date,
-            "shift_leave_time": selectedDepart,
-            "start_site": selectedStart
-        ])
+        let roadsBody = try await gateway(
+            session: auth,
+            service: "web.whimbrel.usns.reservation.vehicle.get_road_site_list",
+            params: [
+                "shift_date": date,
+                "shift_leave_time": selectedDepart,
+                "start_site": selectedStart
+            ],
+            viaWebVPN: viaWebVPN,
+            webVPNCookieHeader: webVPNCookieHeader,
+            onWebVPNCookiesRefreshed: onWebVPNCookiesRefreshed,
+            onOfficialCookiesRefreshed: onOfficialCookiesRefreshed
+        )
         let roadSites = stringArray(roadsBody)
         let selectedRoad = (roadSite.flatMap { roadSites.contains($0) ? $0 : nil }) ?? ""
 
-        let listBody = try await gateway(session: auth, service: "web.whimbrel.usns.reservation.vehicle.list_shift", params: [
-            "shift_date": date,
-            "shift_leave_time": selectedDepart,
-            "road_site": selectedRoad,
-            "start_site": selectedStart,
-            "page": "1",
-            "psize": "50"
-        ])
+        let listBody = try await gateway(
+            session: auth,
+            service: "web.whimbrel.usns.reservation.vehicle.list_shift",
+            params: [
+                "shift_date": date,
+                "shift_leave_time": selectedDepart,
+                "road_site": selectedRoad,
+                "start_site": selectedStart,
+                "page": "1",
+                "psize": "50"
+            ],
+            viaWebVPN: viaWebVPN,
+            webVPNCookieHeader: webVPNCookieHeader,
+            onWebVPNCookiesRefreshed: onWebVPNCookiesRefreshed,
+            onOfficialCookiesRefreshed: onOfficialCookiesRefreshed
+        )
         guard let list = (listBody as? [String: Any])?["list"] as? [[String: Any]] else {
             throw GatewayError("官方班次响应缺少 list")
         }
@@ -460,15 +607,35 @@ final class OfficialClient {
         )
     }
 
-    func fetchSeats(session auth: OfficialSession, vehicleId: String, shiftId: String, shiftDirection: Int, date: String, startSiteId: String, endSiteId: String) async throws -> [SeatInfo] {
-        let body = try await gateway(session: auth, service: "web.whimbrel.usns.reservation.vehicle.seat", params: [
-            "vehicle_id": vehicleId,
-            "shift_id": shiftId,
-            "shift_direction": String(shiftDirection),
-            "shift_date": date,
-            "start_site_id": startSiteId,
-            "end_site_id": endSiteId
-        ])
+    func fetchSeats(
+        session auth: OfficialSession,
+        vehicleId: String,
+        shiftId: String,
+        shiftDirection: Int,
+        date: String,
+        startSiteId: String,
+        endSiteId: String,
+        viaWebVPN: Bool = false,
+        webVPNCookieHeader: String? = nil,
+        onWebVPNCookiesRefreshed: ((String) -> Void)? = nil,
+        onOfficialCookiesRefreshed: ((String) -> Void)? = nil
+    ) async throws -> [SeatInfo] {
+        let body = try await gateway(
+            session: auth,
+            service: "web.whimbrel.usns.reservation.vehicle.seat",
+            params: [
+                "vehicle_id": vehicleId,
+                "shift_id": shiftId,
+                "shift_direction": String(shiftDirection),
+                "shift_date": date,
+                "start_site_id": startSiteId,
+                "end_site_id": endSiteId
+            ],
+            viaWebVPN: viaWebVPN,
+            webVPNCookieHeader: webVPNCookieHeader,
+            onWebVPNCookiesRefreshed: onWebVPNCookiesRefreshed,
+            onOfficialCookiesRefreshed: onOfficialCookiesRefreshed
+        )
         guard let dict = body as? [String: Any], let rows = dict["row_list"] as? [[String: Any]] else {
             throw GatewayError("官方座位响应缺少 row_list")
         }
@@ -534,15 +701,30 @@ final class OfficialClient {
         return result
     }
 
-    func bookingStatus(session auth: OfficialSession, plan: inout BookingPlan) async throws -> BookingWindowState {
-        let body = try await gateway(session: auth, service: "web.whimbrel.usns.reservation.vehicle.list_shift", params: [
-            "shift_date": plan.date,
-            "shift_leave_time": plan.depart,
-            "road_site": plan.roadSite.isEmpty ? plan.endSite : plan.roadSite,
-            "start_site": plan.startSite,
-            "page": "1",
-            "psize": "50"
-        ])
+    func bookingStatus(
+        session auth: OfficialSession,
+        plan: inout BookingPlan,
+        viaWebVPN: Bool = false,
+        webVPNCookieHeader: String? = nil,
+        onWebVPNCookiesRefreshed: ((String) -> Void)? = nil,
+        onOfficialCookiesRefreshed: ((String) -> Void)? = nil
+    ) async throws -> BookingWindowState {
+        let body = try await gateway(
+            session: auth,
+            service: "web.whimbrel.usns.reservation.vehicle.list_shift",
+            params: [
+                "shift_date": plan.date,
+                "shift_leave_time": plan.depart,
+                "road_site": plan.roadSite.isEmpty ? plan.endSite : plan.roadSite,
+                "start_site": plan.startSite,
+                "page": "1",
+                "psize": "50"
+            ],
+            viaWebVPN: viaWebVPN,
+            webVPNCookieHeader: webVPNCookieHeader,
+            onWebVPNCookiesRefreshed: onWebVPNCookiesRefreshed,
+            onOfficialCookiesRefreshed: onOfficialCookiesRefreshed
+        )
         guard let list = (body as? [String: Any])?["list"] as? [[String: Any]] else {
             throw GatewayError("官方班次响应缺少 list")
         }
@@ -574,14 +756,37 @@ final class OfficialClient {
         return .open
     }
 
-    func prepareBooking(session auth: OfficialSession, account: AccountRecord, plan: BookingPlan) async throws -> PreparedBooking {
-        async let userBody = gateway(session: auth, service: "web.whimbrel.usns.user.info")
-        async let fareBody = gateway(session: auth, service: "web.whimbrel.usns.fare.detail", params: [
-            "vehicle_id": plan.vehicleId,
-            "shift_direction": String(plan.shiftDirection),
-            "start_site_num": String(plan.startSiteNum),
-            "end_site_num": String(plan.endSiteNum)
-        ])
+    func prepareBooking(
+        session auth: OfficialSession,
+        account: AccountRecord,
+        plan: BookingPlan,
+        viaWebVPN: Bool = false,
+        webVPNCookieHeader: String? = nil,
+        onWebVPNCookiesRefreshed: ((String) -> Void)? = nil,
+        onOfficialCookiesRefreshed: ((String) -> Void)? = nil
+    ) async throws -> PreparedBooking {
+        async let userBody = gateway(
+            session: auth,
+            service: "web.whimbrel.usns.user.info",
+            viaWebVPN: viaWebVPN,
+            webVPNCookieHeader: webVPNCookieHeader,
+            onWebVPNCookiesRefreshed: onWebVPNCookiesRefreshed,
+            onOfficialCookiesRefreshed: onOfficialCookiesRefreshed
+        )
+        async let fareBody = gateway(
+            session: auth,
+            service: "web.whimbrel.usns.fare.detail",
+            params: [
+                "vehicle_id": plan.vehicleId,
+                "shift_direction": String(plan.shiftDirection),
+                "start_site_num": String(plan.startSiteNum),
+                "end_site_num": String(plan.endSiteNum)
+            ],
+            viaWebVPN: viaWebVPN,
+            webVPNCookieHeader: webVPNCookieHeader,
+            onWebVPNCookiesRefreshed: onWebVPNCookiesRefreshed,
+            onOfficialCookiesRefreshed: onOfficialCookiesRefreshed
+        )
         let (u, f) = try await (userBody, fareBody)
         let uDict = u as? [String: Any]
         let fDict = f as? [String: Any]
@@ -595,7 +800,17 @@ final class OfficialClient {
         )
     }
 
-    func book(session auth: OfficialSession, account: AccountRecord, plan: BookingPlan, seat: SeatInfo, prepared: PreparedBooking) async throws -> BookingResult {
+    func book(
+        session auth: OfficialSession,
+        account: AccountRecord,
+        plan: BookingPlan,
+        seat: SeatInfo,
+        prepared: PreparedBooking,
+        viaWebVPN: Bool = false,
+        webVPNCookieHeader: String? = nil,
+        onWebVPNCookiesRefreshed: ((String) -> Void)? = nil,
+        onOfficialCookiesRefreshed: ((String) -> Void)? = nil
+    ) async throws -> BookingResult {
         var params: [String: String] = [
             "vehicle_id": plan.vehicleId,
             "shift_id": plan.shiftId,
@@ -617,7 +832,16 @@ final class OfficialClient {
         if let fare = prepared.fareFen {
             params["fare"] = String(fare)
         }
-        let body = try await gateway(session: auth, service: "web.whimbrel.usns.reservation.vehicle.add", params: params, mutating: true)
+        let body = try await gateway(
+            session: auth,
+            service: "web.whimbrel.usns.reservation.vehicle.add",
+            params: params,
+            mutating: true,
+            viaWebVPN: viaWebVPN,
+            webVPNCookieHeader: webVPNCookieHeader,
+            onWebVPNCookiesRefreshed: onWebVPNCookiesRefreshed,
+            onOfficialCookiesRefreshed: onOfficialCookiesRefreshed
+        )
         guard let order = body as? [String: Any] else {
             throw GatewayError("官方下单响应格式异常", resultUnknown: true)
         }
@@ -664,7 +888,14 @@ final class OfficialClient {
         return BookingResult(orderId: orderId, paymentHandoff: handoff, paymentError: paymentError, fareFen: prepared.fareFen)
     }
 
-    func cancelReservation(session auth: OfficialSession, reservationId: String) async throws {
+    func cancelReservation(
+        session auth: OfficialSession,
+        reservationId: String,
+        viaWebVPN: Bool = false,
+        webVPNCookieHeader: String? = nil,
+        onWebVPNCookiesRefreshed: ((String) -> Void)? = nil,
+        onOfficialCookiesRefreshed: ((String) -> Void)? = nil
+    ) async throws {
         let trimmed = reservationId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw GatewayError("缺少官方订单号，无法取消预约")
@@ -673,7 +904,11 @@ final class OfficialClient {
             session: auth,
             service: "web.whimbrel.usns.reservation.vehicle.cancel",
             params: ["reservation_id": trimmed],
-            mutating: true
+            mutating: true,
+            viaWebVPN: viaWebVPN,
+            webVPNCookieHeader: webVPNCookieHeader,
+            onWebVPNCookiesRefreshed: onWebVPNCookiesRefreshed,
+            onOfficialCookiesRefreshed: onOfficialCookiesRefreshed
         )
     }
 

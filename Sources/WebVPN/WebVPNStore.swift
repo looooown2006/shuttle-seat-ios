@@ -92,10 +92,25 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
             setNotice("访客会话无效，请重新登录", error: true)
             return
         }
+        normalizedSession.lastRefreshedAt = Date()
         do {
             try vault.save(normalizedSession, key: Self.visitorSessionKey)
             visitorSession = normalizedSession
             setNotice("访客登录已保存")
+        } catch {
+            setNotice("访客会话保存失败，请重试", error: true)
+        }
+    }
+
+    func updateVisitorCookieIfRefreshed(_ newCookieHeader: String) {
+        guard var session = visitorSession else { return }
+        let cookieHeader = WebVPNClient.normalizeCookieHeader(newCookieHeader)
+        guard !cookieHeader.isEmpty, cookieHeader != session.cookieHeader else { return }
+        session.cookieHeader = cookieHeader
+        session.lastRefreshedAt = Date()
+        do {
+            try vault.save(session, key: Self.visitorSessionKey)
+            visitorSession = session
         } catch {
             setNotice("访客会话保存失败，请重试", error: true)
         }

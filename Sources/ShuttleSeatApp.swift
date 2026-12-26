@@ -10,7 +10,7 @@ struct ShuttleSeatApp: App {
 
     init() {
         let webVPN = WebVPNStore()
-        let booking = BookingStore()
+        let booking = BookingStore(authProvider: webVPN)
         let library = LibraryStore(authProvider: webVPN)
         let campusEntry = CampusEntryStore(authProvider: webVPN)
 

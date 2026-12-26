@@ -226,10 +226,14 @@ final class WebVPNClient {
             switch target {
             case .cas:
                 response = try await refresh(using: transport, cookieHeader: cookies).0
-            case .library, .workflow:
-                let path = target == .library
-                    ? "/ic-web/sysConfig/public"
-                    : "/newservice/api/site/info"
+            case .library, .workflow, .shuttle:
+                let path: String
+                switch target {
+                case .library: path = "/ic-web/sysConfig/public"
+                case .workflow: path = "/newservice/api/site/info"
+                case .shuttle: path = "/wx/"
+                case .cas: path = "/"
+                }
                 guard let url = WebVPNURLRewriter.proxyURL(host: target.rawValue, path: path) else {
                     throw WebVPNError.invalidURL
                 }

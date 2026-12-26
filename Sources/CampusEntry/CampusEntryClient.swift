@@ -213,8 +213,17 @@ final class CampusEntryClient {
         transport?.invalidateAndCancel()
     }
 
-    func fetchBaseInfo(route: CampusEntryRoute, cookieHeader: String) async throws -> CampusEntryBaseInfo {
-        let object = try await requestJSON(path: "/newservice/site/user/baseinfo", route: route, cookieHeader: cookieHeader)
+    func fetchBaseInfo(
+        route: CampusEntryRoute,
+        cookieHeader: String,
+        onCookiesRefreshed: ((String) -> Void)? = nil
+    ) async throws -> CampusEntryBaseInfo {
+        let object = try await requestJSON(
+            path: "/newservice/site/user/baseinfo",
+            route: route,
+            cookieHeader: cookieHeader,
+            onCookiesRefreshed: onCookiesRefreshed
+        )
         return try Self.parseBaseInfo(object["d"])
     }
 
@@ -224,11 +233,16 @@ final class CampusEntryClient {
     ]
     private static let matterRefererPath = "newservice/fe/taskCenter/matterApplication?app_id=177"
 
-    func checkAppEligible(route: CampusEntryRoute, cookieHeader: String) async throws -> (eligible: Bool, message: String) {
+    func checkAppEligible(
+        route: CampusEntryRoute,
+        cookieHeader: String,
+        onCookiesRefreshed: ((String) -> Void)? = nil
+    ) async throws -> (eligible: Bool, message: String) {
         let object = try await requestJSON(
             path: "/newservice/site/app/app-check", route: route, cookieHeader: cookieHeader,
             query: [URLQueryItem(name: "app_id", value: "177")],
-            refererPath: Self.matterRefererPath, requireOK: false
+            refererPath: Self.matterRefererPath, requireOK: false,
+            onCookiesRefreshed: onCookiesRefreshed
         )
         let errorCode = Self.string(object["e"])?.uppercased() ?? ""
         if Self.authErrorCodes.contains(errorCode) {
@@ -245,11 +259,16 @@ final class CampusEntryClient {
         return (true, message)
     }
 
-    func fetchStartDepartment(route: CampusEntryRoute, cookieHeader: String) async throws -> (id: Int, name: String) {
+    func fetchStartDepartment(
+        route: CampusEntryRoute,
+        cookieHeader: String,
+        onCookiesRefreshed: ((String) -> Void)? = nil
+    ) async throws -> (id: Int, name: String) {
         let object = try await requestJSON(
             path: "/newservice/site/user/get-start-department", route: route, cookieHeader: cookieHeader,
             query: [URLQueryItem(name: "app_id", value: "177")],
-            refererPath: Self.matterRefererPath
+            refererPath: Self.matterRefererPath,
+            onCookiesRefreshed: onCookiesRefreshed
         )
         let container = Self.container(object["d"])
         let dict = container as? [String: Any]
@@ -270,12 +289,17 @@ final class CampusEntryClient {
         return (id, name)
     }
 
-    func fetchStartData(route: CampusEntryRoute, cookieHeader: String) async throws -> CampusEntryStartData {
-        let department = try await fetchStartDepartment(route: route, cookieHeader: cookieHeader)
+    func fetchStartData(
+        route: CampusEntryRoute,
+        cookieHeader: String,
+        onCookiesRefreshed: ((String) -> Void)? = nil
+    ) async throws -> CampusEntryStartData {
+        let department = try await fetchStartDepartment(route: route, cookieHeader: cookieHeader, onCookiesRefreshed: onCookiesRefreshed)
         let object = try await requestJSON(
             path: "/newservice/site/form/start-data", route: route, cookieHeader: cookieHeader,
             query: [URLQueryItem(name: "app_id", value: "177"), URLQueryItem(name: "department_id", value: String(department.id))],
-            refererPath: Self.matterRefererPath
+            refererPath: Self.matterRefererPath,
+            onCookiesRefreshed: onCookiesRefreshed
         )
         guard let payload = Self.container(object["d"]) else {
             throw CampusEntryError.invalidResponse(detail: "start-data")
@@ -390,42 +414,51 @@ final class CampusEntryClient {
 
     func submitApplication(
         profile: CampusEntryProfile, campus: CampusLocation, route: CampusEntryRoute, cookieHeader: String,
-        now: Date = Date(), durationHours: Int = 24
+        now: Date = Date(), durationHours: Int = 24,
+        onCookiesRefreshed: ((String) -> Void)? = nil
     ) async throws -> String {
         try await submitApplication(
             profile: profile, campuses: [campus], route: route, cookieHeader: cookieHeader,
-            now: now, durationHours: durationHours
+            now: now, durationHours: durationHours, onCookiesRefreshed: onCookiesRefreshed
         )
     }
 
     func submitApplication(
         profile: CampusEntryProfile, campuses: [CampusLocation], route: CampusEntryRoute, cookieHeader: String,
-        now: Date = Date(), durationHours: Int = 24
+        now: Date = Date(), durationHours: Int = 24,
+        onCookiesRefreshed: ((String) -> Void)? = nil
     ) async throws -> String {
         guard durationHours > 0 else { throw CampusEntryError.invalidDateRange }
-        let eligibility = try await checkAppEligible(route: route, cookieHeader: cookieHeader)
+        var activeCookie = WebVPNClient.normalizeCookieHeader(cookieHeader)
+        let handleRefreshed: (String) -> Void = { merged in
+            activeCookie = merged
+            onCookiesRefreshed?(merged)
+        }
+        let eligibility = try await checkAppEligible(route: route, cookieHeader: activeCookie, onCookiesRefreshed: handleRefreshed)
         guard eligibility.eligible else {
             let detail = eligibility.message.trimmingCharacters(in: .whitespacesAndNewlines)
             throw CampusEntryError.applicationUnavailable(detail: detail.isEmpty ? nil : detail)
         }
-        let startData = try await fetchStartData(route: route, cookieHeader: cookieHeader)
+        let startData = try await fetchStartData(route: route, cookieHeader: activeCookie, onCookiesRefreshed: handleRefreshed)
         let formData = try Self.buildFormDataJSON(
             startData: startData, profile: profile, campuses: campuses, startDate: now,
             endDate: now.addingTimeInterval(Double(durationHours) * 3600)
         )
         let saved = try await requestJSON(
-            path: "/newservice/site/app/save", route: route, cookieHeader: cookieHeader,
+            path: "/newservice/site/app/save", route: route, cookieHeader: activeCookie,
             fields: [("app_id", "177"), ("department_id", String(startData.departmentId)), ("form_data", formData), ("load_id[]", "0")],
-            refererPath: Self.matterRefererPath
+            refererPath: Self.matterRefererPath,
+            onCookiesRefreshed: handleRefreshed
         )
         guard let sessId = Self.extractSessionId(from: saved["d"]), !sessId.isEmpty else {
             throw CampusEntryError.invalidResponse(detail: "保存申请未返回编号")
         }
         do {
             _ = try await requestJSON(
-                path: "/newservice/site/app/start", route: route, cookieHeader: cookieHeader,
+                path: "/newservice/site/app/start", route: route, cookieHeader: activeCookie,
                 fields: [("sess_id", sessId), ("data", "{}")],
-                refererPath: Self.matterRefererPath
+                refererPath: Self.matterRefererPath,
+                onCookiesRefreshed: handleRefreshed
             )
         } catch let error as CampusEntryError {
             switch error {
@@ -635,7 +668,8 @@ final class CampusEntryClient {
     private func requestData(
         path: String, route: CampusEntryRoute, cookieHeader: String? = nil,
         query: [URLQueryItem] = [], fields: [(String, String)]? = nil,
-        refererPath: String = "newservice/fe/site/m_portalHome", using transport: URLSession? = nil
+        refererPath: String = "newservice/fe/site/m_portalHome", using transport: URLSession? = nil,
+        onCookiesRefreshed: ((String) -> Void)? = nil
     ) async throws -> Data {
         let base = Self.baseURL(route)
         var components = URLComponents(url: base.appendingPathComponent(String(path.drop(while: { $0 == "/" }))), resolvingAgainstBaseURL: false)
@@ -651,9 +685,11 @@ final class CampusEntryClient {
         let baseString = base.absoluteString.hasSuffix("/") ? base.absoluteString : base.absoluteString + "/"
         let cleanRefererPath = refererPath.hasPrefix("/") ? String(refererPath.dropFirst()) : refererPath
         request.setValue(baseString + cleanRefererPath, forHTTPHeaderField: "Referer")
+        var normalizedCookie: String?
         if let cookieHeader = cookieHeader {
             let normalized = WebVPNClient.normalizeCookieHeader(cookieHeader)
             guard !normalized.isEmpty else { throw CampusEntryError.authenticationRequired }
+            normalizedCookie = normalized
             request.httpShouldHandleCookies = false
             request.setValue(normalized, forHTTPHeaderField: "Cookie")
         }
@@ -676,6 +712,18 @@ final class CampusEntryClient {
         guard let response = result.1 as? HTTPURLResponse else {
             throw CampusEntryError.invalidResponse(detail: Self.endpointLabel(path))
         }
+        if let normalizedCookie,
+           let onCookiesRefreshed,
+           let responseHost = response.url?.host?.lowercased(),
+           responseHost == base.host?.lowercased() {
+            let setCookieHeaders = WebVPNClient.extractSetCookieHeaders(from: response)
+            if !setCookieHeaders.isEmpty {
+                let merged = WebVPNClient.mergeCookies(existing: normalizedCookie, setCookieHeaders: setCookieHeaders)
+                if !merged.isEmpty, merged != normalizedCookie {
+                    onCookiesRefreshed(merged)
+                }
+            }
+        }
         if response.statusCode == 401 || response.statusCode == 403 { throw CampusEntryError.authenticationRequired }
         if let finalURL = response.url,
            finalURL.host != base.host || finalURL.path.lowercased().contains("/login") || finalURL.path.contains("/cas/") {
@@ -696,14 +744,16 @@ final class CampusEntryClient {
         path: String, route: CampusEntryRoute, cookieHeader: String? = nil,
         query: [URLQueryItem] = [], fields: [(String, String)]? = nil,
         refererPath: String = "newservice/fe/site/m_portalHome",
-        using transport: URLSession? = nil, requireOK: Bool = true
+        using transport: URLSession? = nil, requireOK: Bool = true,
+        onCookiesRefreshed: ((String) -> Void)? = nil
     ) async throws -> [String: Any] {
         let label = Self.endpointLabel(path)
         let method = fields == nil ? "GET" : "POST"
         let startedAt = Date()
         let data = try await requestData(
             path: path, route: route, cookieHeader: cookieHeader, query: query,
-            fields: fields, refererPath: refererPath, using: transport
+            fields: fields, refererPath: refererPath, using: transport,
+            onCookiesRefreshed: onCookiesRefreshed
         )
         let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {

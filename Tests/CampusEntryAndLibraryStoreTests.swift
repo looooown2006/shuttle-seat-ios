@@ -38,8 +38,15 @@ private final class MockWebVPNAuth: WebVPNAuthProviding {
 
     func updateWebVPNCookieIfRefreshed(_ newCookieHeader: String) {
         guard var session = webVPNSession else { return }
-        session.cookieHeader = newCookieHeader
+        let cookieHeader = newCookieHeader
+        session.cookieHeader = cookieHeader
         webVPNSession = session
+    }
+
+    func updateVisitorCookieIfRefreshed(_ newCookieHeader: String) {
+        guard var session = visitorSession else { return }
+        session.cookieHeader = newCookieHeader
+        visitorSession = session
     }
 
     func saveVisitorSession(_ session: CampusVisitorSession) {

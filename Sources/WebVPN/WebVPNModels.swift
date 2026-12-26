@@ -22,6 +22,7 @@ struct CampusVisitorSession: Codable, Equatable {
     var departmentName: String? = nil
     var viaWebVPN: Bool = false
     var savedAt: Date = Date()
+    var lastRefreshedAt: Date? = nil
 }
 
 struct QRSession: Identifiable, Equatable {
@@ -56,6 +57,7 @@ enum WebVPNTargetHost: String, CaseIterable {
     case cas = "cas.bucm.edu.cn"
     case library = "kjyy.bucm.edu.cn"
     case workflow = "workflow.bucm.edu.cn"
+    case shuttle = "zhhq.bucm.edu.cn"
 }
 
 @MainActor
@@ -67,6 +69,7 @@ protocol WebVPNAuthProviding: AnyObject {
 
     func refreshWebVPNSessionIfNeeded() async -> Bool
     func updateWebVPNCookieIfRefreshed(_ newCookieHeader: String)
+    func updateVisitorCookieIfRefreshed(_ newCookieHeader: String)
     func saveVisitorSession(_ session: CampusVisitorSession)
 }
 

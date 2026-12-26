@@ -1214,4 +1214,32 @@ final class ShuttleSeatTests: XCTestCase {
         XCTAssertEqual(result.url.host, "127.0.0.1")
         XCTAssertTrue(result.url.path.hasPrefix("/pay/"))
     }
+
+    func testGatewayViaWebVPNRoutesThroughProxyAndMergesCookies() async throws {
+        let client = OfficialClient(timeout: 5.0, protocolClasses: [MockURLProtocol.self])
+        let auth = OfficialSession(sid: "s+1", cookie: "sid=s+1")
+        var capturedURL: URL?
+        var capturedCookie: String?
+        var capturedReferer: String?
+
+        MockURLProtocol.handler = { request in
+            capturedURL = request.url
+            capturedCookie = request.value(forHTTPHeaderField: "Cookie")
+            capturedReferer = request.value(forHTTPHeaderField: "Referer")
+            return (200, self.jsonData(["code": 0, "body": ["user_no": "U1", "real_name": "测试"]]))
+        }
+
+        let record = try await client.fetchUserInfo(
+            session: auth,
+            slot: .A,
+            viaWebVPN: true,
+            webVPNCookieHeader: "wengine_vpn_ticketwebvpn_bucm_edu_cn=vpn1"
+        )
+        XCTAssertEqual(record.userNo, "U1")
+        XCTAssertEqual(capturedURL?.host, "webvpn.bucm.edu.cn")
+        XCTAssertTrue(capturedURL?.path.contains(WebVPNURLRewriter.encryptHost(WebVPNTargetHost.shuttle.rawValue)) == true)
+        XCTAssertTrue(capturedURL?.percentEncodedQuery?.contains("sid=s%2B1") == true)
+        XCTAssertEqual(capturedCookie, "wengine_vpn_ticketwebvpn_bucm_edu_cn=vpn1; sid=s+1")
+        XCTAssertTrue(capturedReferer?.hasPrefix("https://webvpn.bucm.edu.cn/https/") == true)
+    }
 }

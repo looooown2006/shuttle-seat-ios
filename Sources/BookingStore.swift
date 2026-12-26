@@ -68,6 +68,7 @@ final class BookingStore: ObservableObject {
 
     let client: OfficialClient
     private let keychain: VaultStorage
+    private weak var authProvider: WebVPNAuthProviding?
     private let customStateDir: URL?
     private let autoStartScheduler: Bool
     private let enableNotifications: Bool
@@ -92,6 +93,7 @@ final class BookingStore: ObservableObject {
     init(
         client: OfficialClient = OfficialClient(),
         vault: VaultStorage = KeychainStore.shared,
+        authProvider: WebVPNAuthProviding? = nil,
         stateDirectory: URL? = nil,
         autoStartScheduler: Bool = true,
         enableNotifications: Bool = true,
@@ -99,6 +101,7 @@ final class BookingStore: ObservableObject {
     ) {
         self.client = client
         self.keychain = vault
+        self.authProvider = authProvider
         self.customStateDir = stateDirectory
         self.autoStartScheduler = autoStartScheduler
         self.enableNotifications = enableNotifications
@@ -141,10 +144,41 @@ final class BookingStore: ObservableObject {
         keychain.load(PaymentHandoffData.self, key: "payment:\(orderRecordId)")
     }
 
+    var activeWebVPNCookie: String? {
+        guard let raw = authProvider?.webVPNSession?.cookieHeader else { return nil }
+        let normalized = WebVPNClient.normalizeCookieHeader(raw)
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    var isWebVPNRouteActive: Bool {
+        activeWebVPNCookie != nil
+    }
+
+    func updateWebVPNCookieIfRefreshed(_ newCookieHeader: String) {
+        authProvider?.updateWebVPNCookieIfRefreshed(newCookieHeader)
+    }
+
+    func saveOfficialCookieIfRefreshed(accountId: String, newCookieHeader: String) {
+        guard let existing = session(for: accountId) else { return }
+        let cleaned = newCookieHeader.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, cleaned != existing.cookie,
+              let parsed = try? OfficialClient.parseSessionInput(cleaned) else { return }
+        try? keychain.save(parsed, key: "session:\(accountId)")
+    }
+
     func saveLogin(slot: AccountSlot, session: OfficialSession) async throws -> AccountRecord {
         let seq = (loginSeq[slot] ?? 0) + 1
         loginSeq[slot] = seq
-        let record = try await client.fetchUserInfo(session: session, slot: slot)
+        let vpnCookie = activeWebVPNCookie
+        let record = try await client.fetchUserInfo(
+            session: session,
+            slot: slot,
+            viaWebVPN: vpnCookie != nil,
+            webVPNCookieHeader: vpnCookie,
+            onWebVPNCookiesRefreshed: { [weak self] merged in
+                Task { @MainActor in self?.updateWebVPNCookieIfRefreshed(merged) }
+            }
+        )
         guard loginSeq[slot] == seq else { return record }
         try keychain.save(session, key: "session:\(record.id)")
         accounts.removeAll { $0.slot == slot || $0.id == record.id }
@@ -194,7 +228,19 @@ final class BookingStore: ObservableObject {
             throw GatewayError("账号 \(slot.rawValue) 未登录")
         }
         let seq = loginSeq[slot] ?? 0
-        let live = try await client.fetchUserInfo(session: sess, slot: slot)
+        let vpnCookie = activeWebVPNCookie
+        let live = try await client.fetchUserInfo(
+            session: sess,
+            slot: slot,
+            viaWebVPN: vpnCookie != nil,
+            webVPNCookieHeader: vpnCookie,
+            onWebVPNCookiesRefreshed: { [weak self] merged in
+                Task { @MainActor in self?.updateWebVPNCookieIfRefreshed(merged) }
+            },
+            onOfficialCookiesRefreshed: { [weak self] merged in
+                Task { @MainActor in self?.saveOfficialCookieIfRefreshed(accountId: existing.id, newCookieHeader: merged) }
+            }
+        )
         guard (loginSeq[slot] ?? 0) == seq,
               let idx = accounts.firstIndex(where: { $0.id == existing.id && $0.slot == slot && $0.userNo == existing.userNo }) else {
             if account(for: slot) != nil {
@@ -432,7 +478,19 @@ final class BookingStore: ObservableObject {
         )
 
         // Pre-validate booking window with official gateway before saving.
-        _ = try await client.bookingStatus(session: sessA, plan: &plan)
+        let prevalidateVPN = activeWebVPNCookie
+        _ = try await client.bookingStatus(
+            session: sessA,
+            plan: &plan,
+            viaWebVPN: prevalidateVPN != nil,
+            webVPNCookieHeader: prevalidateVPN,
+            onWebVPNCookiesRefreshed: { [weak self] merged in
+                Task { @MainActor in self?.updateWebVPNCookieIfRefreshed(merged) }
+            },
+            onOfficialCookiesRefreshed: { [weak self] merged in
+                Task { @MainActor in self?.saveOfficialCookieIfRefreshed(accountId: accountAId, newCookieHeader: merged) }
+            }
+        )
         for index in plan.accountIds.indices {
             guard verifiedAccount(for: plan, at: index) != nil else {
                 throw GatewayError("账号登录状态已变更，请重新创建计划")
@@ -494,7 +552,19 @@ final class BookingStore: ObservableObject {
             throw GatewayError("账号 \(order.slot.rawValue) 登录凭证已失效，请重新登录后再取消订单")
         }
 
-        try await client.cancelReservation(session: session, reservationId: reservationId)
+        let cancelVPNCookie = activeWebVPNCookie
+        try await client.cancelReservation(
+            session: session,
+            reservationId: reservationId,
+            viaWebVPN: cancelVPNCookie != nil,
+            webVPNCookieHeader: cancelVPNCookie,
+            onWebVPNCookiesRefreshed: { [weak self] merged in
+                Task { @MainActor in self?.updateWebVPNCookieIfRefreshed(merged) }
+            },
+            onOfficialCookiesRefreshed: { [weak self] merged in
+                Task { @MainActor in self?.saveOfficialCookieIfRefreshed(accountId: sessionAccountId, newCookieHeader: merged) }
+            }
+        )
 
         guard let liveTaskIdx = tasks.firstIndex(where: { $0.id == taskId }),
               let liveOrderIdx = tasks[liveTaskIdx].orders.firstIndex(where: { $0.id == orderRecordId }) else {
@@ -713,9 +783,20 @@ final class BookingStore: ObservableObject {
             return
         }
 
+        let planVPNCookie = activeWebVPNCookie
+        let planViaWebVPN = planVPNCookie != nil
+        let onPlanVPNRefreshed: (String) -> Void = { [weak self] merged in
+            Task { @MainActor in self?.updateWebVPNCookieIfRefreshed(merged) }
+        }
         let preflightStartedAt = Date()
         do {
-            let status = try await client.bookingStatus(session: firstSession, plan: &plan)
+            let status = try await client.bookingStatus(
+                session: firstSession,
+                plan: &plan,
+                viaWebVPN: planViaWebVPN,
+                webVPNCookieHeader: planVPNCookie,
+                onWebVPNCookiesRefreshed: onPlanVPNRefreshed
+            )
             guard let liveIdx = plans.firstIndex(where: { $0.id == planId && $0.status == .scheduled }) else { return }
             if plans[liveIdx].canMendCode != plan.canMendCode {
                 updatePlanField(planId) { $0.canMendCode = plan.canMendCode }
@@ -757,7 +838,10 @@ final class BookingStore: ObservableObject {
                 shiftDirection: plan.shiftDirection,
                 date: plan.date,
                 startSiteId: plan.startSiteId,
-                endSiteId: plan.endSiteId
+                endSiteId: plan.endSiteId,
+                viaWebVPN: planViaWebVPN,
+                webVPNCookieHeader: planVPNCookie,
+                onWebVPNCookiesRefreshed: onPlanVPNRefreshed
             )
             guard plans.contains(where: { $0.id == planId && $0.status == .scheduled }) else { return }
             if plan.seatMode == .auto {
@@ -778,7 +862,17 @@ final class BookingStore: ObservableObject {
                 guard let (acc, sess) = verifiedAccount(for: plan, at: index) else {
                     throw GatewayError("原绑定账号已退出或已更换，未提交预约")
                 }
-                let prepared = try await client.prepareBooking(session: sess, account: acc, plan: plan)
+                let prepared = try await client.prepareBooking(
+                    session: sess,
+                    account: acc,
+                    plan: plan,
+                    viaWebVPN: planViaWebVPN,
+                    webVPNCookieHeader: planVPNCookie,
+                    onWebVPNCookiesRefreshed: onPlanVPNRefreshed,
+                    onOfficialCookiesRefreshed: { [weak self] merged in
+                        Task { @MainActor in self?.saveOfficialCookieIfRefreshed(accountId: acc.id, newCookieHeader: merged) }
+                    }
+                )
                 guard prepared.userNo == acc.userNo else {
                     throw GatewayError("当前会话对应的官方账号与计划绑定账号不一致，已中止提交")
                 }
@@ -851,7 +945,10 @@ final class BookingStore: ObservableObject {
                             shiftDirection: plan.shiftDirection,
                             date: plan.date,
                             startSiteId: plan.startSiteId,
-                            endSiteId: plan.endSiteId
+                            endSiteId: plan.endSiteId,
+                            viaWebVPN: planViaWebVPN,
+                            webVPNCookieHeader: planVPNCookie,
+                            onWebVPNCookiesRefreshed: onPlanVPNRefreshed
                         ) {
                             cachedSeats = refreshed
                             currentSeat = SeatRanking.rankByPreferences(seats: cachedSeats, preferences: plan.seatPreferences, blockedSeqs: blocked).first
@@ -875,7 +972,10 @@ final class BookingStore: ObservableObject {
                                 shiftDirection: plan.shiftDirection,
                                 date: plan.date,
                                 startSiteId: plan.startSiteId,
-                                endSiteId: plan.endSiteId
+                                endSiteId: plan.endSiteId,
+                                viaWebVPN: planViaWebVPN,
+                                webVPNCookieHeader: planVPNCookie,
+                                onWebVPNCookiesRefreshed: onPlanVPNRefreshed
                             ) {
                                 cachedSeats = refreshed
                                 currentSeat = SeatRanking.rankByPreferences(seats: cachedSeats, preferences: plan.seatPreferences, blockedSeqs: preferredBlocked).first
@@ -948,7 +1048,19 @@ final class BookingStore: ObservableObject {
                     updateTask(task)
 
                     do {
-                        let result = try await client.book(session: liveSess, account: liveAcc, plan: plan, seat: seat, prepared: preparedList[index])
+                        let result = try await client.book(
+                            session: liveSess,
+                            account: liveAcc,
+                            plan: plan,
+                            seat: seat,
+                            prepared: preparedList[index],
+                            viaWebVPN: planViaWebVPN,
+                            webVPNCookieHeader: planVPNCookie,
+                            onWebVPNCookiesRefreshed: onPlanVPNRefreshed,
+                            onOfficialCookiesRefreshed: { [weak self] merged in
+                                Task { @MainActor in self?.saveOfficialCookieIfRefreshed(accountId: liveAcc.id, newCookieHeader: merged) }
+                            }
+                        )
                         orderRecord.status = .success
                         orderRecord.orderId = result.orderId
                         orderRecord.fareFen = result.fareFen
@@ -998,7 +1110,10 @@ final class BookingStore: ObservableObject {
                                     shiftDirection: plan.shiftDirection,
                                     date: plan.date,
                                     startSiteId: plan.startSiteId,
-                                    endSiteId: plan.endSiteId
+                                    endSiteId: plan.endSiteId,
+                                    viaWebVPN: planViaWebVPN,
+                                    webVPNCookieHeader: planVPNCookie,
+                                    onWebVPNCookiesRefreshed: onPlanVPNRefreshed
                                 ) {
                                     cachedSeats = refreshed
                                     nextSeat = SeatRanking.rankByPreferences(seats: cachedSeats, preferences: plan.seatPreferences, blockedSeqs: preferredBlocked).first

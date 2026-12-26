@@ -193,7 +193,11 @@ final class WebVPNTests: XCTestCase {
         )
         store.saveVisitorSession(visitor)
         XCTAssertTrue(store.isVisitorAuthenticated)
+        XCTAssertNotNil(store.visitorSession?.lastRefreshedAt)
         XCTAssertTrue(vault.hasValue(forKey: "session:campus-visitor"))
+
+        store.updateVisitorCookieIfRefreshed("JSESSIONID=visitor-2; extra=ok")
+        XCTAssertEqual(store.visitorSession?.cookieHeader, "JSESSIONID=visitor-2; extra=ok")
 
         let reloaded = WebVPNStore(client: WebVPNClient(), vault: vault, autoKeepAlive: false)
         XCTAssertTrue(reloaded.isWebVPNAuthenticated)
@@ -204,6 +208,7 @@ final class WebVPNTests: XCTestCase {
         )
         XCTAssertTrue(reloaded.isVisitorAuthenticated)
         XCTAssertEqual(reloaded.visitorSession?.departmentId, 12)
+        XCTAssertEqual(reloaded.visitorSession?.cookieHeader, "JSESSIONID=visitor-2; extra=ok")
 
         reloaded.logoutWebVPN()
         XCTAssertFalse(reloaded.isWebVPNAuthenticated)
@@ -227,5 +232,26 @@ final class WebVPNTests: XCTestCase {
         XCTAssertTrue(store.isError)
         XCTAssertNil(store.webVPNSession)
         XCTAssertFalse(store.isWebVPNAuthenticated)
+    }
+
+    func testShuttleGatewayURLRewritingAndCookieMerge() throws {
+        let encrypted = WebVPNURLRewriter.encryptHost(WebVPNTargetHost.shuttle.rawValue)
+        let url = try OfficialClient.gatewayURL(
+            viaWebVPN: true,
+            service: "web.whimbrel.usns.user.info",
+            sid: "abc+def==",
+            params: ["shift_date": "2026-12-26"]
+        )
+        XCTAssertEqual(url.host, "webvpn.bucm.edu.cn")
+        XCTAssertTrue(url.path.hasPrefix("/https/\(encrypted)/wx/api/gateway"))
+        XCTAssertTrue(url.percentEncodedQuery?.contains("sid=abc%2Bdef") == true)
+        XCTAssertEqual(
+            OfficialClient.composeCookieHeader(
+                officialCookie: "sid=official-sid",
+                webVPNCookie: "wengine_vpn_ticketwebvpn_bucm_edu_cn=vpn-ticket; sid=stale",
+                viaWebVPN: true
+            ),
+            "wengine_vpn_ticketwebvpn_bucm_edu_cn=vpn-ticket; sid=official-sid"
+        )
     }
 }

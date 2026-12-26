@@ -67,7 +67,10 @@ struct ContentView: View {
         }
         .tint(AppTheme.accent)
         .sheet(item: $loginSlot) { slot in
-            WebLoginSheet(slot: slot) { session in
+            WebLoginSheet(
+                slot: slot,
+                webVPNCookie: webVPNStore.webVPNSession?.cookieHeader
+            ) { session in
                 Task { @MainActor in
                     do {
                         _ = try await store.saveLogin(slot: slot, session: session)

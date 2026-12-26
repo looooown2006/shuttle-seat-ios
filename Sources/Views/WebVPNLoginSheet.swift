@@ -474,6 +474,10 @@ struct VisitorLoginSheet: View {
                 }
             }
             .onAppear {
+                if webVPNStore.visitorSession?.viaWebVPN == true,
+                   webVPNStore.isWebVPNAuthenticated {
+                    route = .webVPN
+                }
                 if mode == .qr && qrSession == nil && !isStartingQR {
                     startVisitorQR(allowFallback: true)
                 }
