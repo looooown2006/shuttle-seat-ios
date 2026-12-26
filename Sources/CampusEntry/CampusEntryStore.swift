@@ -317,7 +317,6 @@ final class CampusEntryStore: ObservableObject {
             let cookie = WebVPNClient.normalizeCookieHeader(webVPN.cookieHeader)
             if !cookie.isEmpty {
                 attempts.append((.webVPN, cookie, "student-webVPN", true))
-                return attempts
             }
         }
         if let visitor, visitor.viaWebVPN {
@@ -325,9 +324,7 @@ final class CampusEntryStore: ObservableObject {
             if !cookie.isEmpty {
                 attempts.append((.webVPN, cookie, "visitor-webVPN", false))
             }
-            return attempts
-        }
-        if let visitor, !visitor.viaWebVPN {
+        } else if let visitor, !visitor.viaWebVPN {
             let cookie = WebVPNClient.normalizeCookieHeader(visitor.cookieHeader)
             if !cookie.isEmpty {
                 attempts.append((.direct, cookie, "visitor-direct", false))

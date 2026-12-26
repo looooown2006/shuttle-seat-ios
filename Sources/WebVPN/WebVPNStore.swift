@@ -20,12 +20,14 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
     private static let webVPNSessionKey = "session:webvpn"
     private static let visitorSessionKey = "session:campus-visitor"
     private static let refreshInterval: TimeInterval = 5 * 60
+    private static let networkRetryCooldown: TimeInterval = 15
     private var keepAliveTimer: Timer?
     private var refreshTask: Task<Bool, Never>?
     private var sessionRevision = UUID()
     private var healthRevision = UUID()
     private var lastRefreshAttemptAt: Date?
     private var lastRefreshSucceeded = false
+    private var lastRefreshFailedDueToNetwork = false
 
     var isWebVPNAuthenticated: Bool {
         guard let session = webVPNSession else { return false }
@@ -155,9 +157,11 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
         }
         guard let session = webVPNSession, isWebVPNAuthenticated else { return false }
         let now = Date()
-        if let attemptedAt = lastRefreshAttemptAt,
-           now.timeIntervalSince(attemptedAt) < Self.refreshInterval {
-            return lastRefreshSucceeded
+        if let attemptedAt = lastRefreshAttemptAt {
+            let cooldown = lastRefreshFailedDueToNetwork ? Self.networkRetryCooldown : Self.refreshInterval
+            if now.timeIntervalSince(attemptedAt) < cooldown {
+                return lastRefreshSucceeded
+            }
         }
         if let refreshedAt = session.lastRefreshedAt,
            now.timeIntervalSince(refreshedAt) < Self.refreshInterval {
@@ -174,7 +178,13 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
         session.lastRefreshedAt = Date()
         do {
             try vault.save(session, key: Self.webVPNSessionKey)
-            invalidateSessionWork()
+            sessionRevision = UUID()
+            refreshTask?.cancel()
+            refreshTask = nil
+            isRefreshing = false
+            lastRefreshAttemptAt = nil
+            lastRefreshSucceeded = false
+            lastRefreshFailedDueToNetwork = false
             webVPNSession = session
         } catch {
             setNotice("WebVPN 会话保存失败，请重试", error: true)
@@ -228,6 +238,7 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
         guard sessionRevision == revision, !Task.isCancelled else { return false }
         switch result {
         case .valid(var refreshedSession):
+            lastRefreshFailedDueToNetwork = false
             refreshedSession.cookieHeader = WebVPNClient.normalizeCookieHeader(refreshedSession.cookieHeader)
             guard !refreshedSession.cookieHeader.isEmpty else {
                 setNotice("WebVPN 会话校验失败，请重新登录", error: true)
@@ -247,6 +258,7 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
                 return false
             }
         case .expired:
+            lastRefreshFailedDueToNetwork = false
             vault.delete(key: Self.webVPNSessionKey)
             invalidateSessionWork()
             webVPNSession = nil
@@ -254,6 +266,7 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
             setNotice("WebVPN 登录已过期，请重新登录", error: true)
             return false
         case .networkError:
+            lastRefreshFailedDueToNetwork = true
             setNotice("WebVPN 会话校验暂未完成，请稍后重试", error: true)
             return false
         }
@@ -266,6 +279,7 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
         isRefreshing = false
         lastRefreshAttemptAt = nil
         lastRefreshSucceeded = false
+        lastRefreshFailedDueToNetwork = false
         invalidateHealthCheck()
     }
 

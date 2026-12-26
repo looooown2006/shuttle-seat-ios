@@ -363,4 +363,28 @@ final class LibraryCryptoAndRulesTests: XCTestCase {
             resvInfo: resvInfo
         )
     }
+
+    func testLibrarySeatAndStudyRoomDecodeNullFields() throws {
+        let seatJSON = """
+        [{"devId":"101","devSn":null,"devName":null,"devStatus":"0","openState":1,"roomId":2,"roomName":null,"labId":3,"labName":null,"openStart":null,"openEnd":null,"resvInfo":[{"id":1,"startTime":null,"endTime":"2026-12-26 10:00:00"}]}]
+        """
+        let seats = try JSONDecoder().decode([LibrarySeat].self, from: Data(seatJSON.utf8))
+        XCTAssertEqual(seats.count, 1)
+        XCTAssertEqual(seats[0].devId, 101)
+        XCTAssertEqual(seats[0].devName, "")
+        XCTAssertEqual(seats[0].resvInfo.count, 1)
+        XCTAssertEqual(seats[0].resvInfo[0].id, "1")
+        XCTAssertEqual(seats[0].resvInfo[0].startTime, "")
+
+        let roomJSON = """
+        [{"devId":202,"devSn":null,"devName":null,"minUser":"2","maxUser":4,"roomName":null,"labName":null,"openStart":null,"openEnd":null,"resvInfo":null}]
+        """
+        let rooms = try JSONDecoder().decode([LibraryStudyRoom].self, from: Data(roomJSON.utf8))
+        XCTAssertEqual(rooms.count, 1)
+        XCTAssertEqual(rooms[0].devId, 202)
+        XCTAssertEqual(rooms[0].devName, "")
+        XCTAssertEqual(rooms[0].minUser, 2)
+        XCTAssertEqual(rooms[0].maxUser, 4)
+        XCTAssertTrue(rooms[0].resvInfo.isEmpty)
+    }
 }

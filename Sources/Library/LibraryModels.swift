@@ -31,6 +31,36 @@ struct LibrarySeatResvSlot: Codable, Equatable, Identifiable {
     var startTime: String
     var endTime: String
     var resvStatus: Int?
+
+    init(
+        id: String,
+        uuid: String? = nil,
+        resvId: Int? = nil,
+        startTime: String,
+        endTime: String,
+        resvStatus: Int? = nil
+    ) {
+        self.id = id
+        self.uuid = uuid
+        self.resvId = resvId
+        self.startTime = startTime
+        self.endTime = endTime
+        self.resvStatus = resvStatus
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        uuid = try? c.decodeIfPresent(String.self, forKey: .uuid)
+        resvId = (try? c.decodeIfPresent(Int.self, forKey: .resvId))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .resvId)).flatMap(Int.init)
+        let rawId = (try? c.decodeIfPresent(String.self, forKey: .id))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let intId = (try? c.decodeIfPresent(Int.self, forKey: .id)).map(String.init)
+        id = (rawId?.isEmpty == false ? rawId : nil) ?? intId ?? uuid ?? resvId.map(String.init) ?? ""
+        startTime = (try? c.decodeIfPresent(String.self, forKey: .startTime)) ?? ""
+        endTime = (try? c.decodeIfPresent(String.self, forKey: .endTime)) ?? ""
+        resvStatus = (try? c.decodeIfPresent(Int.self, forKey: .resvStatus))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .resvStatus)).flatMap(Int.init)
+    }
 }
 
 struct LibraryResvRule: Codable, Equatable {
@@ -62,6 +92,73 @@ struct LibrarySeat: Codable, Identifiable, Equatable {
     var openEnd: String
     var resvRule: LibraryResvRule?
     var resvInfo: [LibrarySeatResvSlot]
+
+    init(
+        devId: Int,
+        devSn: Int,
+        devName: String,
+        devStatus: Int,
+        openState: Int,
+        roomId: Int,
+        roomName: String,
+        labId: Int,
+        labName: String,
+        coordinate: String? = nil,
+        openStart: String,
+        openEnd: String,
+        resvRule: LibraryResvRule? = nil,
+        resvInfo: [LibrarySeatResvSlot] = []
+    ) {
+        self.devId = devId
+        self.devSn = devSn
+        self.devName = devName
+        self.devStatus = devStatus
+        self.openState = openState
+        self.roomId = roomId
+        self.roomName = roomName
+        self.labId = labId
+        self.labName = labName
+        self.coordinate = coordinate
+        self.openStart = openStart
+        self.openEnd = openEnd
+        self.resvRule = resvRule
+        self.resvInfo = resvInfo
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let intId = try? c.decode(Int.self, forKey: .devId) {
+            devId = intId
+        } else if let strId = try? c.decode(String.self, forKey: .devId),
+                  let parsed = Int(strId.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            devId = parsed
+        } else {
+            throw DecodingError.dataCorruptedError(forKey: .devId, in: c, debugDescription: "Missing or invalid devId")
+        }
+        devSn = (try? c.decodeIfPresent(Int.self, forKey: .devSn))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .devSn)).flatMap(Int.init)
+            ?? 0
+        devName = (try? c.decodeIfPresent(String.self, forKey: .devName)) ?? ""
+        devStatus = (try? c.decodeIfPresent(Int.self, forKey: .devStatus))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .devStatus)).flatMap(Int.init)
+            ?? 0
+        openState = (try? c.decodeIfPresent(Int.self, forKey: .openState))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .openState)).flatMap(Int.init)
+            ?? 0
+        roomId = (try? c.decodeIfPresent(Int.self, forKey: .roomId))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .roomId)).flatMap(Int.init)
+            ?? 0
+        roomName = (try? c.decodeIfPresent(String.self, forKey: .roomName)) ?? ""
+        labId = (try? c.decodeIfPresent(Int.self, forKey: .labId))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .labId)).flatMap(Int.init)
+            ?? 0
+        labName = (try? c.decodeIfPresent(String.self, forKey: .labName)) ?? ""
+        coordinate = try? c.decodeIfPresent(String.self, forKey: .coordinate)
+        openStart = (try? c.decodeIfPresent(String.self, forKey: .openStart)) ?? ""
+        openEnd = (try? c.decodeIfPresent(String.self, forKey: .openEnd)) ?? ""
+        resvRule = try? c.decodeIfPresent(LibraryResvRule.self, forKey: .resvRule)
+        resvInfo = (try? c.decodeIfPresent([LibrarySeatResvSlot].self, forKey: .resvInfo)) ?? []
+    }
 
     var id: Int { devId }
     var xPercent: Double? { parsedCoordinate?.0 }
@@ -197,6 +294,60 @@ struct LibraryStudyRoom: Codable, Identifiable, Equatable {
     var openStart: String
     var openEnd: String
     var resvInfo: [LibrarySeatResvSlot]
+
+    init(
+        devId: Int,
+        devSn: Int,
+        devName: String,
+        minUser: Int,
+        maxUser: Int,
+        roomSn: String? = nil,
+        roomName: String,
+        labName: String,
+        openStart: String,
+        openEnd: String,
+        resvInfo: [LibrarySeatResvSlot] = []
+    ) {
+        self.devId = devId
+        self.devSn = devSn
+        self.devName = devName
+        self.minUser = minUser
+        self.maxUser = maxUser
+        self.roomSn = roomSn
+        self.roomName = roomName
+        self.labName = labName
+        self.openStart = openStart
+        self.openEnd = openEnd
+        self.resvInfo = resvInfo
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let intId = try? c.decode(Int.self, forKey: .devId) {
+            devId = intId
+        } else if let strId = try? c.decode(String.self, forKey: .devId),
+                  let parsed = Int(strId.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            devId = parsed
+        } else {
+            throw DecodingError.dataCorruptedError(forKey: .devId, in: c, debugDescription: "Missing or invalid devId")
+        }
+        devSn = (try? c.decodeIfPresent(Int.self, forKey: .devSn))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .devSn)).flatMap(Int.init)
+            ?? 0
+        devName = (try? c.decodeIfPresent(String.self, forKey: .devName)) ?? ""
+        minUser = (try? c.decodeIfPresent(Int.self, forKey: .minUser))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .minUser)).flatMap(Int.init)
+            ?? 0
+        maxUser = (try? c.decodeIfPresent(Int.self, forKey: .maxUser))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .maxUser)).flatMap(Int.init)
+            ?? 0
+        roomSn = try? c.decodeIfPresent(String.self, forKey: .roomSn)
+        roomName = (try? c.decodeIfPresent(String.self, forKey: .roomName)) ?? ""
+        labName = (try? c.decodeIfPresent(String.self, forKey: .labName)) ?? ""
+        openStart = (try? c.decodeIfPresent(String.self, forKey: .openStart)) ?? ""
+        openEnd = (try? c.decodeIfPresent(String.self, forKey: .openEnd)) ?? ""
+        resvInfo = (try? c.decodeIfPresent([LibrarySeatResvSlot].self, forKey: .resvInfo)) ?? []
+    }
 }
 
 struct LibraryMemberCandidate: Codable, Identifiable, Equatable {

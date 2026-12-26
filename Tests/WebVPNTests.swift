@@ -244,10 +244,10 @@ final class WebVPNTests: XCTestCase {
         )
         XCTAssertEqual(url.host, "webvpn.bucm.edu.cn")
         XCTAssertTrue(url.path.hasPrefix("/https/\(encrypted)/wx/api/gateway"))
-        XCTAssertTrue(url.percentEncodedQuery?.contains("sid=abc%2Bdef") == true)
+        XCTAssertTrue(URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedQuery?.contains("sid=abc%2Bdef") == true)
         XCTAssertEqual(
             OfficialClient.composeCookieHeader(
-                officialCookie: "sid=official-sid",
+                officialCookie: "wengine_vpn_ticketwebvpn_bucm_edu_cn=stale-vpn; sid=official-sid",
                 webVPNCookie: "wengine_vpn_ticketwebvpn_bucm_edu_cn=vpn-ticket; sid=stale",
                 viaWebVPN: true
             ),

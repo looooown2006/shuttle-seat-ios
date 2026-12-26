@@ -241,7 +241,16 @@ final class OfficialClient {
         }
         let normalizedVPN = WebVPNClient.normalizeCookieHeader(webVPNCookie)
         guard !normalizedVPN.isEmpty else { return officialCookie }
-        return WebVPNClient.normalizeCookieHeader("\(normalizedVPN); \(officialCookie)")
+        let filteredOfficial = officialCookie
+            .split(separator: ";")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { pair in
+                let name = pair.split(separator: "=", maxSplits: 1).first.map { $0.lowercased() } ?? ""
+                return !name.hasPrefix("wengine_vpn_ticket")
+            }
+            .joined(separator: "; ")
+        guard !filteredOfficial.isEmpty else { return normalizedVPN }
+        return WebVPNClient.normalizeCookieHeader("\(normalizedVPN); \(filteredOfficial)")
     }
 
     func gateway(
@@ -301,10 +310,19 @@ final class OfficialClient {
         if !setCookieHeaders.isEmpty,
            let responseHost = http.url?.host?.lowercased(),
            responseHost == url.host?.lowercased() {
-            if useWebVPN, let vpnBase = normalizedVPN, let onWebVPNCookiesRefreshed {
-                let mergedVPN = WebVPNClient.mergeCookies(existing: vpnBase, setCookieHeaders: setCookieHeaders)
-                if !mergedVPN.isEmpty, mergedVPN != vpnBase {
-                    onWebVPNCookiesRefreshed(mergedVPN)
+            if useWebVPN, let vpnBase = normalizedVPN {
+                if let onWebVPNCookiesRefreshed {
+                    let mergedVPN = WebVPNClient.mergeCookies(existing: vpnBase, setCookieHeaders: setCookieHeaders)
+                    if !mergedVPN.isEmpty, mergedVPN != vpnBase {
+                        onWebVPNCookiesRefreshed(mergedVPN)
+                    }
+                }
+                if let onOfficialCookiesRefreshed,
+                   setCookieHeaders.contains(where: { $0.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("sid=") }) {
+                    let mergedOfficial = WebVPNClient.mergeCookies(existing: auth.cookie, setCookieHeaders: setCookieHeaders)
+                    if !mergedOfficial.isEmpty, mergedOfficial != auth.cookie {
+                        onOfficialCookiesRefreshed(mergedOfficial)
+                    }
                 }
             } else if !useWebVPN, let onOfficialCookiesRefreshed {
                 let mergedOfficial = WebVPNClient.mergeCookies(existing: auth.cookie, setCookieHeaders: setCookieHeaders)

@@ -1238,7 +1238,7 @@ final class ShuttleSeatTests: XCTestCase {
         XCTAssertEqual(record.userNo, "U1")
         XCTAssertEqual(capturedURL?.host, "webvpn.bucm.edu.cn")
         XCTAssertTrue(capturedURL?.path.contains(WebVPNURLRewriter.encryptHost(WebVPNTargetHost.shuttle.rawValue)) == true)
-        XCTAssertTrue(capturedURL?.percentEncodedQuery?.contains("sid=s%2B1") == true)
+        XCTAssertTrue(URLComponents(url: try XCTUnwrap(capturedURL), resolvingAgainstBaseURL: false)?.percentEncodedQuery?.contains("sid=s%2B1") == true)
         XCTAssertEqual(capturedCookie, "wengine_vpn_ticketwebvpn_bucm_edu_cn=vpn1; sid=s+1")
         XCTAssertTrue(capturedReferer?.hasPrefix("https://webvpn.bucm.edu.cn/https/") == true)
     }
