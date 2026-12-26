@@ -1057,7 +1057,7 @@ private struct WebLoginContainerView<Content: View>: View {
 
 // MARK: - Trusted Host Guard & Cookie Helpers
 
-private enum WebLoginHostGuard {
+enum WebLoginHostGuard {
     static let externalAppSchemes: Set<String> = ["weixin", "weixinulapi", "wxwork", "wxworkrdm"]
 
     private static let trustedOAuthHosts: Set<String> = [
