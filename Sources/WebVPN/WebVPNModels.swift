@@ -7,6 +7,10 @@ struct WebVPNSession: Codable, Equatable {
     var displayName: String? = nil
     var savedAt: Date = Date()
     var lastRefreshedAt: Date? = nil
+    /// CAS cookies captured during the QR/web login, including the TGC. Kept in the
+    /// same encrypted Keychain item as the WebVPN session so silent CAS SSO can mint
+    /// a fresh `wengine_vpn_ticket` when the old one reaches its absolute TTL.
+    var casCookieHeader: String? = nil
 }
 
 struct WebVPNUserInfo: Codable, Equatable {
@@ -157,3 +161,4 @@ enum WebVPNURLRewriter {
         return value.addingPercentEncoding(withAllowedCharacters: allowedCharacters)
     }
 }
+

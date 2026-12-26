@@ -22,6 +22,8 @@ struct SettingsView: View {
     @State private var relayTestResult: (message: String, isError: Bool)?
     @State private var relayTestTask: Task<Void, Never>?
     @State private var relayTestSeq = 0
+    @State private var casUsername = ""
+    @State private var casPassword = ""
     @FocusState private var focusedField: Field?
 
     init(
@@ -59,6 +61,7 @@ struct SettingsView: View {
                 }
 
                 webVPNSection
+                casAutoLoginSection
                 visitorSessionSection
                 accountsSection
                 backgroundKeepAliveSection
@@ -142,6 +145,48 @@ struct SettingsView: View {
             },
             onLogout: { showWebVPNLogoutConfirm = true }
         )
+    }
+
+    private var casAutoLoginSection: some View {
+        Section {
+            TextField("CAS 学号 / 工号", text: $casUsername)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            SecureField("统一身份认证密码", text: $casPassword)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button {
+                if webVPNStore.saveCASAutoLoginCredential(username: casUsername, password: casPassword) {
+                    casPassword = ""
+                }
+            } label: {
+                Label(webVPNStore.casAutoLoginUsername == nil ? "保存并开启自动重登" : "更新自动重登凭据", systemImage: "key.fill")
+            }
+            .disabled(casUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || casPassword.isEmpty)
+            if let saved = webVPNStore.casAutoLoginUsername {
+                HStack {
+                    Text("已保存：\(saved)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 6)
+                    Button("移除", role: .destructive) {
+                        webVPNStore.clearCASAutoLoginCredential()
+                        casPassword = ""
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.borderless)
+                }
+            }
+        } header: {
+            Text("CAS 自动重登（免扫码）")
+        } footer: {
+            Text("凭据仅加密保存在本机钥匙串。wengine_vpn_ticket、CAS TGC、eai-sess 或班车 sid 到达绝对过期时间后，优先用扫码登录时保存的 CAS TGC 静默重登；TGC 本身过期时，再用这里的统一身份认证账号密码自动获取新 TGC。密码不会写入日志或明文文件。")
+        }
+        .onAppear {
+            if casUsername.isEmpty, let saved = webVPNStore.casAutoLoginUsername {
+                casUsername = saved
+            }
+        }
     }
 
     private var visitorSessionSection: some View {

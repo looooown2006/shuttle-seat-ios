@@ -81,6 +81,8 @@ final class BookingStore: ObservableObject {
     private var runningPlanIds = Set<String>()
     private var retryAfter: [String: Date] = [:]
     private var loginSeq: [AccountSlot: Int] = [:]
+    private var lastShuttleAutoHealAt: Date?
+    private static let shuttleAutoHealCooldown: TimeInterval = 300
 
     private var stateDirectoryURL: URL {
         customStateDir ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -230,23 +232,41 @@ final class BookingStore: ObservableObject {
 
     func verifyAccountSession(slot: AccountSlot) async throws -> AccountRecord {
         guard let existing = account(for: slot),
-              let sess = session(for: existing.id) else {
+              var sess = session(for: existing.id) else {
             throw GatewayError("账号 \(slot.rawValue) 未登录")
         }
         let seq = loginSeq[slot] ?? 0
         let vpnCookie = activeWebVPNCookie
-        let live = try await client.fetchUserInfo(
-            session: sess,
-            slot: slot,
-            viaWebVPN: vpnCookie != nil,
-            webVPNCookieHeader: vpnCookie,
-            onWebVPNCookiesRefreshed: { [weak self] merged in
-                Task { @MainActor in self?.updateWebVPNCookieIfRefreshed(merged) }
-            },
-            onOfficialCookiesRefreshed: { [weak self] merged in
-                Task { @MainActor in self?.saveOfficialCookieIfRefreshed(accountId: existing.id, newCookieHeader: merged) }
+
+        func fetchLive(_ current: OfficialSession) async throws -> AccountRecord {
+            try await client.fetchUserInfo(
+                session: current,
+                slot: slot,
+                viaWebVPN: vpnCookie != nil,
+                webVPNCookieHeader: vpnCookie,
+                onWebVPNCookiesRefreshed: { [weak self] merged in
+                    Task { @MainActor in self?.updateWebVPNCookieIfRefreshed(merged) }
+                },
+                onOfficialCookiesRefreshed: { [weak self] merged in
+                    Task { @MainActor in self?.saveOfficialCookieIfRefreshed(accountId: existing.id, newCookieHeader: merged) }
+                }
+            )
+        }
+
+        let live: AccountRecord
+        do {
+            live = try await fetchLive(sess)
+        } catch let error as GatewayError where Self.isShuttleAuthExpired(error) {
+            // The shuttle sid has an absolute TTL. Retry through CAS SSO
+            // (`web.user.sso_login`) so a valid TGC/password can mint a new sid
+            // without asking the user to scan the shuttle WeChat QR again.
+            guard let renewed = await acquireShuttleSSOSession(for: existing, existingSession: sess) else {
+                throw error
             }
-        )
+            sess = renewed
+            setNotice("账号 \(slot.rawValue) 会话已过期，正在通过 CAS 自动重登…")
+            live = try await fetchLive(sess)
+        }
         guard (loginSeq[slot] ?? 0) == seq,
               let idx = accounts.firstIndex(where: { $0.id == existing.id && $0.slot == slot && $0.userNo == existing.userNo }) else {
             if account(for: slot) != nil {
@@ -262,6 +282,45 @@ final class BookingStore: ObservableObject {
         let updated = accounts[idx]
         saveState()
         return updated
+    }
+
+    private static func isShuttleAuthExpired(_ error: GatewayError) -> Bool {
+        if ["AUTH_EXPIRED", "WEBVPN_AUTH_REQUIRED", "GATEWAY_AUTH_EXPIRED"].contains(error.code ?? "") { return true }
+        let message = error.message
+        return message.contains("会话已过期") || message.contains("请重新登录") || message.lowercased().contains("session expired")
+    }
+
+    /// Exchange the saved CAS TGC (or optional saved CAS credential) for a new
+    /// shuttle sid. Refuses to overwrite the account unless the returned identity
+    /// matches the account already bound to this slot.
+    private func acquireShuttleSSOSession(for account: AccountRecord, existingSession: OfficialSession) async -> OfficialSession? {
+        guard let webVPN = authProvider as? WebVPNStore,
+              let result = await webVPN.acquireShuttleSSOSession() else { return nil }
+        let uid = result.userId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let name = result.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let matchesUserNo = !uid.isEmpty && uid == account.userNo
+        let matchesName = !name.isEmpty && name == account.displayName
+        guard matchesUserNo || matchesName else {
+            DebugLog.warn("SHUTTLE", "CAS SSO identity mismatch; keeping existing stored session")
+            return nil
+        }
+        guard result.session.sid != existingSession.sid || result.session.cookie != existingSession.cookie else { return nil }
+        do {
+            try keychain.save(result.session, key: "session:\(account.id)")
+            setNotice("账号 \(account.slot.rawValue) 已通过 CAS 免扫码自动重登")
+            return result.session
+        } catch {
+            DebugLog.error("SHUTTLE", "failed to persist CAS-refreshed shuttle session")
+            return nil
+        }
+    }
+
+    private func healExpiredShuttleSessionsIfNeeded(now: Date) async {
+        if let last = lastShuttleAutoHealAt, now.timeIntervalSince(last) < Self.shuttleAutoHealCooldown { return }
+        lastShuttleAutoHealAt = now
+        for slot in AccountSlot.allCases where account(for: slot) != nil {
+            _ = try? await verifyAccountSession(slot: slot)
+        }
     }
 
     var activePlanCount: Int {
@@ -752,6 +811,9 @@ final class BookingStore: ObservableObject {
             updateIdleTimer()
         }
         guard hasScheduled else { return }
+        if plans.contains(where: { $0.status == .scheduled && $0.preflightAt.timeIntervalSince(now) < 900 }) {
+            await healExpiredShuttleSessionsIfNeeded(now: now)
+        }
         let duePlans = plans.filter {
             $0.status == .scheduled
                 && $0.preflightAt <= now

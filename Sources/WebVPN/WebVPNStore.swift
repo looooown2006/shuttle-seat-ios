@@ -14,11 +14,14 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
     @Published private(set) var workflowHealth: ServiceHealthSnapshot.ProbeState = .idle
     @Published private(set) var isProbingServices = false
     @Published private(set) var lastHealthCheckAt: Date?
+    /// Non-secret tail of the optional CAS auto-login credential (shown in Settings).
+    @Published private(set) var casAutoLoginUsername: String?
 
     let client: WebVPNClient
     private let vault: VaultStorage
     private static let webVPNSessionKey = "session:webvpn"
     private static let visitorSessionKey = "session:campus-visitor"
+    private static let casCredentialKey = "credentials:cas-auto-login"
     private static let refreshInterval: TimeInterval = 5 * 60
     private static let networkRetryCooldown: TimeInterval = 15
     private var keepAliveTimer: Timer?
@@ -28,6 +31,7 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
     private var lastRefreshAttemptAt: Date?
     private var lastRefreshSucceeded = false
     private var lastRefreshFailedDueToNetwork = false
+    private var casCredential: CASAutoLoginCredential?
 
     var isWebVPNAuthenticated: Bool {
         guard let session = webVPNSession else { return false }
@@ -48,6 +52,9 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
         self.vault = vault
         self.webVPNSession = vault.load(WebVPNSession.self, key: Self.webVPNSessionKey)
         self.visitorSession = vault.load(CampusVisitorSession.self, key: Self.visitorSessionKey)
+        let savedCredential = vault.load(CASAutoLoginCredential.self, key: Self.casCredentialKey)
+        self.casCredential = savedCredential
+        self.casAutoLoginUsername = savedCredential?.username
         if autoKeepAlive {
             keepAliveTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
@@ -85,6 +92,58 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
         invalidateSessionWork()
         webVPNSession = nil
         setNotice("WebVPN 已退出")
+    }
+
+    /// Save optional CAS credentials in the encrypted vault. They are only used
+    /// after the captured CAS TGC reaches its own absolute TTL.
+    @discardableResult
+    func saveCASAutoLoginCredential(username: String, password: String) -> Bool {
+        let user = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !user.isEmpty, !password.isEmpty, user.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value <= 0x7E }) else {
+            setNotice("请填写有效的 CAS 学号/工号和密码", error: true)
+            return false
+        }
+        let credential = CASAutoLoginCredential(username: user, password: password)
+        do {
+            try vault.save(credential, key: Self.casCredentialKey)
+            casCredential = credential
+            casAutoLoginUsername = user
+            setNotice("CAS 自动重登凭据已加密保存")
+            return true
+        } catch {
+            setNotice("CAS 自动重登凭据保存失败，请重试", error: true)
+            return false
+        }
+    }
+
+    func clearCASAutoLoginCredential() {
+        vault.delete(key: Self.casCredentialKey)
+        casCredential = nil
+        casAutoLoginUsername = nil
+        setNotice("已关闭 CAS 自动重登")
+    }
+
+    /// Obtain a fresh shuttle `sid` without the WeChat QR page by exchanging a
+    /// CAS service ticket for zhhq through the official `web.user.sso_login`.
+    func acquireShuttleSSOSession() async -> ShuttleSSOSession? {
+        let cas = CASReauthClient()
+        guard let result = await cas.acquireShuttleSession(
+            existingCASHeader: webVPNSession?.casCookieHeader,
+            credential: casCredential
+        ) else { return nil }
+        if var session = webVPNSession,
+           !result.casCookieHeader.isEmpty,
+           session.casCookieHeader != result.casCookieHeader {
+            session.casCookieHeader = result.casCookieHeader
+            do {
+                try vault.save(session, key: Self.webVPNSessionKey)
+                webVPNSession = session
+            } catch {
+                // The refreshed ticket itself is still usable for this response;
+                // persistence will be retried on the next normal save.
+            }
+        }
+        return result
     }
 
     func saveVisitorSession(_ session: CampusVisitorSession) {
@@ -259,11 +318,31 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
             }
         case .expired:
             lastRefreshFailedDueToNetwork = false
+            // The wengine ticket has an absolute TTL. Renew it silently from the
+            // captured CAS TGC (or, once the TGC itself expires, from the optional
+            // encrypted CAS credential) instead of dropping straight to QR login.
+            setNotice("WebVPN 会话已过期，正在自动重登…")
+            let cas = CASReauthClient()
+            if let renewed = await cas.renewWebVPNSession(existing: session, credential: casCredential),
+               sessionRevision == revision, !Task.isCancelled {
+                do {
+                    try vault.save(renewed, key: Self.webVPNSessionKey)
+                    invalidateHealthCheck()
+                    webVPNSession = renewed
+                    lastRefreshSucceeded = true
+                    setNotice("WebVPN 会话已自动续期")
+                    return true
+                } catch {
+                    setNotice("WebVPN 会话保存失败，请重试", error: true)
+                    return false
+                }
+            }
+            guard sessionRevision == revision, !Task.isCancelled else { return false }
             vault.delete(key: Self.webVPNSessionKey)
             invalidateSessionWork()
             webVPNSession = nil
             webVPNHealth = .warning("WebVPN 登录已过期")
-            setNotice("WebVPN 登录已过期，请重新登录", error: true)
+            setNotice("WebVPN 登录已过期，请重新扫码登录", error: true)
             return false
         case .networkError:
             lastRefreshFailedDueToNetwork = true

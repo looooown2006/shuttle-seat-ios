@@ -58,15 +58,15 @@ final class LibraryStore: ObservableObject {
     init(authProvider: WebVPNAuthProviding, client: LibraryClient = LibraryClient(), stateDirectory: URL? = nil, autoStartScheduler: Bool = true, enableNotifications: Bool = true) {
         self.authProvider = authProvider
         self.client = client
+        self.autoStartScheduler = autoStartScheduler
+        self.enableNotifications = enableNotifications
+        let directory = stateDirectory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        stateURL = directory.appendingPathComponent("library-workbench-state.json")
         self.client.onCookiesRefreshed = { [weak self] merged in
             Task { @MainActor in
                 self?.authProvider.updateWebVPNCookieIfRefreshed(merged)
             }
         }
-        self.autoStartScheduler = autoStartScheduler
-        self.enableNotifications = enableNotifications
-        let directory = stateDirectory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        stateURL = directory.appendingPathComponent("library-workbench-state.json")
         if FileManager.default.fileExists(atPath: stateURL.path) {
             if let data = try? Data(contentsOf: stateURL),
                let state = try? JSONDecoder().decode(PersistedState.self, from: data) {
@@ -536,3 +536,4 @@ final class LibraryStore: ObservableObject {
         if changed { onKeepAliveDemandChanged?() }
     }
 }
+

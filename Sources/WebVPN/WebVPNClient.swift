@@ -173,10 +173,12 @@ final class WebVPNClient {
         }
         login.session.finishTasksAndInvalidate()
         guard authenticated else { return .expired }
+        let casCookies = Self.cookieHeader(in: login.cookies, host: "cas.bucm.edu.cn")
         return .authenticated(WebVPNSession(
             cookieHeader: Self.cookieHeader(in: login.cookies),
             username: info.username,
-            lastRefreshedAt: Date()
+            lastRefreshedAt: Date(),
+            casCookieHeader: casCookies.isEmpty ? nil : casCookies
         ))
     }
 
@@ -350,8 +352,18 @@ final class WebVPNClient {
     }
 
     private static func cookieHeader(in storage: HTTPCookieStorage) -> String {
-        let cookies = (storage.cookies(for: origin) ?? []).filter {
-            $0.expiresDate.map { $0 > Date() } ?? true
+        cookieHeader(in: storage, host: origin.host ?? "webvpn.bucm.edu.cn")
+    }
+
+    /// Collect live cookies for one host. Used to capture the CAS TGC from the same
+    /// isolated login session that produced the WebVPN ticket.
+    static func cookieHeader(in storage: HTTPCookieStorage, host: String) -> String {
+        let now = Date()
+        let expected = host.lowercased()
+        let cookies = (storage.cookies ?? []).filter { cookie in
+            let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+            let notExpired = cookie.expiresDate.map { $0 > now } ?? true
+            return domain == expected && notExpired
         }.sorted { $0.path.count < $1.path.count }
         return normalizeCookieHeader(cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; "))
     }
@@ -459,3 +471,4 @@ final class WebVPNClient {
         return fields.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
     }
 }
+
