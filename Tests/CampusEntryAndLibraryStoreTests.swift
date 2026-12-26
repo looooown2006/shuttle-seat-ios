@@ -32,6 +32,10 @@ private final class MockWebVPNAuth: WebVPNAuthProviding {
     var isWebVPNAuthenticated: Bool { webVPNSession != nil }
     var isVisitorAuthenticated: Bool { visitorSession != nil }
 
+    func verifyWebVPNSession() async -> Bool {
+        return refreshResult && webVPNSession != nil
+    }
+
     func refreshWebVPNSessionIfNeeded() async -> Bool {
         return refreshResult && webVPNSession != nil
     }

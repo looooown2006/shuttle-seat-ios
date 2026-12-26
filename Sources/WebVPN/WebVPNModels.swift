@@ -71,6 +71,7 @@ protocol WebVPNAuthProviding: AnyObject {
     var isWebVPNAuthenticated: Bool { get }
     var isVisitorAuthenticated: Bool { get }
 
+    func verifyWebVPNSession() async -> Bool
     func refreshWebVPNSessionIfNeeded() async -> Bool
     func updateWebVPNCookieIfRefreshed(_ newCookieHeader: String)
     func updateVisitorCookieIfRefreshed(_ newCookieHeader: String)
