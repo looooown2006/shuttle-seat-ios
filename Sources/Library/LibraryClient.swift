@@ -65,6 +65,7 @@ final class LibraryClient {
     private let session: URLSession
     private let ownsSession: Bool
     private let floorplans = NSCache<NSNumber, NSData>()
+    var onCookiesRefreshed: ((String) -> Void)?
 
     init(session: URLSession? = nil) {
         if let session = session {
@@ -452,6 +453,19 @@ final class LibraryClient {
         let hasToken = !token.isEmpty
         let hasCookie = !cookieHeader.isEmpty
         let (data, response) = try await perform(request)
+        if viaWebVPN,
+           let onCookiesRefreshed,
+           let responseHost = response.url?.host?.lowercased(),
+           responseHost == url.host?.lowercased() {
+            let normalizedCookie = WebVPNClient.normalizeCookieHeader(cookieHeader)
+            let setCookieHeaders = WebVPNClient.extractSetCookieHeaders(from: response)
+            if !normalizedCookie.isEmpty, !setCookieHeaders.isEmpty {
+                let merged = WebVPNClient.mergeCookies(existing: normalizedCookie, setCookieHeaders: setCookieHeaders)
+                if !merged.isEmpty, merged != normalizedCookie {
+                    onCookiesRefreshed(merged)
+                }
+            }
+        }
         let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             DebugLog.error("LIB", "\(method) \(path) HTTP \(response.statusCode) \(elapsedMs)ms 非JSON hasToken=\(hasToken) hasCookie=\(hasCookie)")

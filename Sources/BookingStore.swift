@@ -170,6 +170,7 @@ final class BookingStore: ObservableObject {
         let seq = (loginSeq[slot] ?? 0) + 1
         loginSeq[slot] = seq
         let vpnCookie = activeWebVPNCookie
+        var latestSession = session
         let record = try await client.fetchUserInfo(
             session: session,
             slot: slot,
@@ -177,10 +178,15 @@ final class BookingStore: ObservableObject {
             webVPNCookieHeader: vpnCookie,
             onWebVPNCookiesRefreshed: { [weak self] merged in
                 Task { @MainActor in self?.updateWebVPNCookieIfRefreshed(merged) }
+            },
+            onOfficialCookiesRefreshed: { merged in
+                if let parsed = try? OfficialClient.parseSessionInput(merged) {
+                    latestSession = parsed
+                }
             }
         )
         guard loginSeq[slot] == seq else { return record }
-        try keychain.save(session, key: "session:\(record.id)")
+        try keychain.save(latestSession, key: "session:\(record.id)")
         accounts.removeAll { $0.slot == slot || $0.id == record.id }
         accounts.append(record)
         accounts.sort { $0.slot.rawValue < $1.slot.rawValue }

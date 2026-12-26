@@ -58,6 +58,11 @@ final class LibraryStore: ObservableObject {
     init(authProvider: WebVPNAuthProviding, client: LibraryClient = LibraryClient(), stateDirectory: URL? = nil, autoStartScheduler: Bool = true, enableNotifications: Bool = true) {
         self.authProvider = authProvider
         self.client = client
+        self.client.onCookiesRefreshed = { [weak self] merged in
+            Task { @MainActor in
+                self?.authProvider.updateWebVPNCookieIfRefreshed(merged)
+            }
+        }
         self.autoStartScheduler = autoStartScheduler
         self.enableNotifications = enableNotifications
         let directory = stateDirectory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!

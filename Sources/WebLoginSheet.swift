@@ -295,7 +295,19 @@ private struct IsolatedOfficialLoginWebView: UIViewRepresentable {
         context.coordinator.onCaptured = onCaptured
         if context.coordinator.lastReloadSeq != reloadSeq {
             context.coordinator.lastReloadSeq = reloadSeq
-            uiView.load(URLRequest(url: targetURL))
+            if viaWebVPN, let rawCookie = webVPNCookie {
+                let cookies = WebLoginHostGuard.makeHTTPCookies(from: rawCookie, domain: "webvpn.bucm.edu.cn")
+                let group = DispatchGroup()
+                for cookie in cookies {
+                    group.enter()
+                    uiView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie) { group.leave() }
+                }
+                group.notify(queue: .main) {
+                    uiView.load(URLRequest(url: targetURL))
+                }
+            } else {
+                uiView.load(URLRequest(url: targetURL))
+            }
         }
     }
 

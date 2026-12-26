@@ -193,7 +193,7 @@ struct LibrarySeat: Codable, Identifiable, Equatable {
         for slot in resvInfo {
             guard let slotBegin = Self.parseTimestampKey(slot.startTime, anchorDate: anchorDate),
                   let slotEnd = Self.parseTimestampKey(slot.endTime, anchorDate: anchorDate),
-                  slotBegin < slotEnd else { return .unavailable }
+                  slotBegin < slotEnd else { continue }
             if begin < slotEnd && slotBegin < end { return .conflict }
         }
         return resvInfo.isEmpty ? .available : .partiallyOccupied
