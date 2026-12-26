@@ -73,7 +73,7 @@ final class CASReauthTests: XCTestCase {
 
     func testShuttleSSOResponseParsesBodySidAndIdentity() throws {
         let url = URL(string: "https://zhhq.bucm.edu.cn/wx/api/gateway")!
-        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"]) as HTTPURLResponse?)
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"]))
         let data = try JSONSerialization.data(withJSONObject: [
             "code": 0,
             "msg": "SUCC",
@@ -95,7 +95,7 @@ final class CASReauthTests: XCTestCase {
         let response = try XCTUnwrap(HTTPURLResponse(
             url: url, statusCode: 200, httpVersion: nil,
             headerFields: ["Set-Cookie": "sid=cookie-sid; Path=/wx; HttpOnly"]
-        ) as HTTPURLResponse?)
+        ))
         let data = try JSONSerialization.data(withJSONObject: ["code": 0, "body": ["user": ["user_no": "20240001"]]])
         let session = try CASReauthClient.parseShuttleSSOResponse(data: data, response: response, casCookieHeader: "")
         XCTAssertEqual(session.session.sid, "cookie-sid")
@@ -104,7 +104,7 @@ final class CASReauthTests: XCTestCase {
 
     func testShuttleSSORejectsNonZeroGatewayCode() throws {
         let url = URL(string: "https://zhhq.bucm.edu.cn/wx/api/gateway")!
-        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil) as HTTPURLResponse?)
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
         let data = try JSONSerialization.data(withJSONObject: ["code": 6, "msg": "鉴权失败", "body": NSNull()])
         XCTAssertThrowsError(try CASReauthClient.parseShuttleSSOResponse(data: data, response: response, casCookieHeader: ""))
     }
