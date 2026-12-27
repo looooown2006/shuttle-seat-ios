@@ -92,7 +92,7 @@ struct BookingView: View {
     /// so it polls and submits as soon as the gateway really reports OPEN.
     private var shouldSubmitImmediately: Bool {
         guard let route = selectedRoute else { return false }
-        let timeReached = route.officialOpenAt.map { Date() >= $0 } ?? true
+        let timeReached = route.officialOpenAt.map { Date() >= $0 } ?? false
         return timeReached
             && !route.bookingWindowNotOpen
             && !route.bookingWindowClosed
