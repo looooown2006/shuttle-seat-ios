@@ -124,6 +124,9 @@ final class CASReauthTests: XCTestCase {
         let fragmentURL = URL(string: "https://zhhq.bucm.edu.cn/wx/#/basicSsoCb?ticket=ST-FRAG-456&foo=bar")!
         XCTAssertEqual(CASReauthClient.extractTicket(from: fragmentURL), "ST-FRAG-456")
 
+        let encodedFragmentURL = URL(string: "https://zhhq.bucm.edu.cn/wx/#/basicSsoCb?ticket=ST%25%2B1")!
+        XCTAssertEqual(CASReauthClient.extractTicket(from: encodedFragmentURL), "ST%+1")
+
         let missingURL = URL(string: "https://zhhq.bucm.edu.cn/wx/#/basicSsoCb")!
         XCTAssertNil(CASReauthClient.extractTicket(from: missingURL))
     }
@@ -150,8 +153,46 @@ final class CASReauthTests: XCTestCase {
             "body": ["sid": "should-fail-sid"]
         ])
         XCTAssertThrowsError(try CASReauthClient.parseShuttleSSOResponse(data: boolData, response: response, casCookieHeader: ""))
+
+        let fractionalData = try JSONSerialization.data(withJSONObject: [
+            "code": 0.5,
+            "body": ["sid": "should-fail-sid"]
+        ])
+        XCTAssertThrowsError(try CASReauthClient.parseShuttleSSOResponse(data: fractionalData, response: response, casCookieHeader: ""))
     }
 
+    func testShuttleSSOSidFallbackSkipsInvalidSid() throws {
+        let url = URL(string: "https://zhhq.bucm.edu.cn/wx/api/gateway")!
+        let response = try XCTUnwrap(HTTPURLResponse(
+            url: url, statusCode: 200, httpVersion: nil,
+            headerFields: ["Set-Cookie": "sid=valid-cookie-sid; Path=/wx; HttpOnly"]
+        ))
+        let data = try JSONSerialization.data(withJSONObject: [
+            "code": 0,
+            "body": ["sid": "bad;sid", "user": ["sid": "also bad"]]
+        ])
+        let session = try CASReauthClient.parseShuttleSSOResponse(data: data, response: response, casCookieHeader: "")
+        XCTAssertEqual(session.session.sid, "valid-cookie-sid")
+    }
+
+    func testCASLoginFormScopesInputsToLoginFormAndDefaultsActionToResponseURL() throws {
+        let html = """
+        <form id="loginForm" method="post">
+          <input type="hidden" name="lt" value="LT-REAL" />
+        </form>
+        <form id="otherForm" method="post" action="/other">
+          <input type="hidden" name="lt" value="LT-FAKE" />
+          <input type="hidden" name="extra" value="BAD" />
+        </form>
+        """
+        let base = URL(string: "https://cas.bucm.edu.cn/cas/login?service=https%3A%2F%2Fwebvpn.bucm.edu.cn%2Flogin")!
+        let form = try XCTUnwrap(CASReauthClient.parseLoginForm(html: html, responseURL: base))
+        XCTAssertEqual(form.actionURL, base)
+        XCTAssertEqual(form.fields["lt"], "LT-REAL")
+        XCTAssertNil(form.fields["extra"])
+    }
+
+    @MainActor
     func testMatchesCASIdentityHandlesNormalizedPhoneAndPreventsNameCollision() {
         XCTAssertTrue(BookingStore.matchesCASIdentity(
             accountUserNo: "20240001",
