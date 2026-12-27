@@ -20,6 +20,19 @@ struct OfficialSession: Codable, Equatable {
     let cookie: String
 }
 
+/// How a booking attempt is started from the booking screen.
+/// - `immediate`: official window already reports OPEN; submit now.
+/// - `scheduled`: official window is not open yet; keep checking and submit as soon as it opens.
+enum BookingStartMode: String {
+    case immediate
+    case scheduled
+}
+
+enum ShuttleBookingTiming {
+    /// Start checking the official booking window this many seconds before the calculated opening.
+    static let preflightLeadTime: TimeInterval = 5
+}
+
 enum BookingMode: String, Codable, CaseIterable {
     case single
     case dual

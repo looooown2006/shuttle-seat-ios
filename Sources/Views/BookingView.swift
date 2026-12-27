@@ -86,6 +86,31 @@ struct BookingView: View {
         store.account(for: .A) == nil ? .A : .B
     }
 
+    /// True only when the official window is currently known to be open. If the
+    /// local clock has passed the calculated opening time but the last official
+    /// response still says "waiting", keep using the scheduled (early-grab) path
+    /// so it polls and submits as soon as the gateway really reports OPEN.
+    private var shouldSubmitImmediately: Bool {
+        guard let route = selectedRoute else { return false }
+        let timeReached = route.officialOpenAt.map { Date() >= $0 } ?? true
+        return timeReached
+            && !route.bookingWindowNotOpen
+            && !route.bookingWindowClosed
+            && route.canBook
+            && route.shiftEnableBookToday
+            && !route.shiftExpired
+            && !route.shiftBookedUp
+    }
+
+    private var selectedRouteCanAttemptBooking: Bool {
+        guard let route = selectedRoute else { return false }
+        return route.canBook
+            && route.shiftEnableBookToday
+            && !route.shiftExpired
+            && !route.shiftBookedUp
+            && !route.bookingWindowClosed
+    }
+
     private var dualAccountReadinessWarning: String? {
         guard bookingMode == .dual else { return nil }
         if store.accounts.count < 2 {
@@ -423,18 +448,37 @@ struct BookingView: View {
                 manualSeatContent
             }
 
+            if let route = selectedRoute {
+                Group {
+                    if !selectedRouteCanAttemptBooking {
+                        Text("当前班次不可预约：\(route.statusText)")
+                            .foregroundStyle(AppTheme.warning)
+                    } else if shouldSubmitImmediately {
+                        Text("官方当前已开放预约，点击后立即提交；支付仍需在「计划与订单」中手动完成。")
+                    } else {
+                        Text("提前抢票：官方开放前 \(Int(ShuttleBookingTiming.preflightLeadTime)) 秒开始预检，开放后自动提交选座；请保持 App 运行。")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
             Button {
-                Task { @MainActor in await savePlan() }
+                let startMode: BookingStartMode = shouldSubmitImmediately ? .immediate : .scheduled
+                Task { @MainActor in await savePlan(startMode: startMode) }
             } label: {
                 PrimaryActionButtonLabel(
-                    title: isSavingPlan ? "正在保存…" : "保存预约计划",
-                    icon: "checkmark.circle",
+                    title: isSavingPlan
+                        ? (shouldSubmitImmediately ? "正在预约…" : "正在保存…")
+                        : (shouldSubmitImmediately ? "立即预约" : "提前抢票（开放时自动提交）"),
+                    icon: shouldSubmitImmediately ? "bolt.fill" : "alarm.fill",
                     isLoading: isSavingPlan
                 )
             }
             .buttonStyle(.borderedProminent)
             .tint(AppTheme.accent)
-            .disabled(isLoading || selectedRoute == nil)
+            .disabled(isLoading || selectedRoute == nil || !selectedRouteCanAttemptBooking)
 
             if !saveFeedback.isEmpty {
                 NoticeBanner(
@@ -745,7 +789,7 @@ struct BookingView: View {
     }
 
     @MainActor
-    private func savePlan() async {
+    private func savePlan(startMode: BookingStartMode) async {
         guard !isSavingPlan else { return }
         syncAccountSelection()
         guard let route = selectedRoute else {
@@ -768,13 +812,15 @@ struct BookingView: View {
                 accountBId: bookingMode == .dual ? selectedAccountBId : nil,
                 route: route,
                 manualSeatA: manualSeatA,
-                manualSeatB: manualSeatB
+                manualSeatB: manualSeatB,
+                startMode: startMode
             )
             let isNoticeError = store.isError
-            let msg = store.statusMessage.isEmpty ? "预约计划已保存" : store.statusMessage
+            let fallbackMessage = startMode == .immediate ? "预约已提交" : "提前抢票计划已保存"
+            let msg = store.statusMessage.isEmpty ? fallbackMessage : store.statusMessage
             saveFeedback = msg
             saveFeedbackIsError = isNoticeError
-            alertTitle = isNoticeError ? "预约状态提示" : "预约计划已保存"
+            alertTitle = startMode == .immediate ? "预约结果" : (isNoticeError ? "预约状态提示" : "提前抢票计划已保存")
             alertMessage = msg
             alertShowGoToPlans = true
             showSaveAlert = true
@@ -783,7 +829,7 @@ struct BookingView: View {
             saveFeedback = msg
             saveFeedbackIsError = true
             store.setNotice(msg, error: true)
-            alertTitle = "无法保存预约计划"
+            alertTitle = startMode == .immediate ? "无法立即预约" : "无法保存提前抢票计划"
             alertMessage = msg
             alertShowGoToPlans = msg.contains("已有待执行计划") || msg.contains("结果未知")
             showSaveAlert = true

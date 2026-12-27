@@ -514,7 +514,8 @@ final class BookingStore: ObservableObject {
         accountBId: String?,
         route: RouteShift,
         manualSeatA: SeatInfo?,
-        manualSeatB: SeatInfo?
+        manualSeatB: SeatInfo?,
+        startMode: BookingStartMode = .scheduled
     ) async throws {
         guard let accA = accounts.first(where: { $0.id == accountAId }),
               !accA.userNo.isEmpty,
@@ -584,7 +585,7 @@ final class BookingStore: ObservableObject {
             startSiteNum: route.startSiteNum,
             endSiteNum: route.endSiteNum,
             officialOpenAt: openAt,
-            preflightAt: openAt.addingTimeInterval(-5),
+            preflightAt: startMode == .immediate ? now : openAt.addingTimeInterval(-ShuttleBookingTiming.preflightLeadTime),
             status: .scheduled,
             error: nil,
             createdAt: now,
@@ -593,7 +594,7 @@ final class BookingStore: ObservableObject {
 
         // Pre-validate booking window with official gateway before saving.
         let prevalidateVPN = activeWebVPNCookie
-        _ = try await client.bookingStatus(
+        let prevalidatedState = try await client.bookingStatus(
             session: sessA,
             plan: &plan,
             viaWebVPN: prevalidateVPN != nil,
@@ -605,6 +606,9 @@ final class BookingStore: ObservableObject {
                 Task { @MainActor in self?.saveOfficialCookieIfRefreshed(accountId: accountAId, newCookieHeader: merged) }
             }
         )
+        if startMode == .immediate, prevalidatedState != .open {
+            throw GatewayError("官方当前尚未开放预约，请使用「提前抢票」保存定时计划，由系统在开放时自动提交")
+        }
         for index in plan.accountIds.indices {
             guard verifiedAccount(for: plan, at: index) != nil else {
                 throw GatewayError("账号登录状态已变更，请重新创建计划")
@@ -618,10 +622,15 @@ final class BookingStore: ObservableObject {
         updateIdleTimer()
         scheduleOpeningReminder(for: plan)
         if saved {
-            if isBackgroundKeepAliveRunning {
-                setNotice("预约计划已保存（开放时间 \(BeijingTime.formatDateTime(plan.officialOpenAt))）；后台熄屏保活已开启，勿手动划掉 App 即可自动预约")
-            } else {
-                setNotice("预约计划已保存；请于 \(BeijingTime.formatDateTime(plan.officialOpenAt)) 前保持 App 在前台亮屏")
+            switch startMode {
+            case .immediate:
+                setNotice("正在向官方提交预约…")
+            case .scheduled:
+                if isBackgroundKeepAliveRunning {
+                    setNotice("提前抢票计划已保存（开放时间 \(BeijingTime.formatDateTime(plan.officialOpenAt))）；后台熄屏保活已开启，开放前 \(Int(ShuttleBookingTiming.preflightLeadTime)) 秒开始预检并自动提交")
+                } else {
+                    setNotice("提前抢票计划已保存；请于 \(BeijingTime.formatDateTime(plan.officialOpenAt)) 前保持 App 在前台亮屏，系统将自动抢票")
+                }
             }
         }
         await tick()

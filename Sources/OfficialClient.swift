@@ -1,6 +1,6 @@
 import Foundation
 
-enum BookingWindowState {
+enum BookingWindowState: Equatable {
     case waiting
     case open
 }

@@ -474,6 +474,163 @@ final class ShuttleSeatTests: XCTestCase {
     }
 
     @MainActor
+    func testImmediateBookingRejectsWaitingGatewayWithoutSavingPlan() async throws {
+        let (store, _) = makeStore()
+        MockURLProtocol.handler = { request in
+            let service = self.queryParam(request, "service")
+            switch service {
+            case "web.whimbrel.usns.user.info":
+                return (200, self.jsonData(["code": 0, "body": ["user_no": "U100", "real_name": "测试用户", "phone": "13800000001"]]))
+            case "web.whimbrel.usns.reservation.vehicle.list_shift":
+                // Local clock says the calculated opening has passed, but the official
+                // gateway still reports waiting. Immediate submit must not fire yet.
+                return (200, self.jsonData(["code": 0, "body": ["list": [[
+                    "shift_id": "shift-1", "vehicle_enable_book": "1", "shift_booked_up": "0",
+                    "shift_expire": "0", "can_mend": "2", "exceed_book_time": "1", "shift_enable_book_today": "1"
+                ]]]]))
+            default:
+                return (200, self.jsonData(["code": 0, "body": [:]]))
+            }
+        }
+
+        let accA = try await store.saveLogin(slot: .A, session: OfficialSession(sid: "sid-u100-123456", cookie: "sid=sid-u100-123456"))
+        let route = sampleRoute(openAt: Date().addingTimeInterval(-10))
+        do {
+            try await store.createPlan(
+                mode: .single, seatMode: .auto, seatPreferences: [.largeSpace],
+                accountAId: accA.id, accountBId: nil, route: route,
+                manualSeatA: nil, manualSeatB: nil, startMode: .immediate
+            )
+            XCTFail("Expected immediate booking to be rejected while official gateway is waiting")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("提前抢票"), "Actual error: \(error.localizedDescription)")
+        }
+        XCTAssertTrue(store.plans.isEmpty, "Rejected immediate attempt must not leave a scheduled plan")
+        XCTAssertTrue(store.tasks.isEmpty)
+    }
+
+    @MainActor
+    func testImmediateBookingSubmitsOpenShiftAndSavesOrder() async throws {
+        let (store, _) = makeStore()
+        var submittedSeats: [String] = []
+
+        MockURLProtocol.handler = { request in
+            let service = self.queryParam(request, "service")
+            switch service {
+            case "web.whimbrel.usns.user.info":
+                return (200, self.jsonData(["code": 0, "body": ["user_no": "U100", "real_name": "测试用户", "phone": "13800000001"]]))
+            case "web.whimbrel.usns.fare.detail":
+                return (200, self.jsonData(["code": 0, "body": ["fare": 500]]))
+            case "web.whimbrel.usns.reservation.vehicle.list_shift":
+                return (200, self.jsonData(["code": 0, "body": ["list": [[
+                    "shift_id": "shift-1", "vehicle_enable_book": "1", "shift_booked_up": "0",
+                    "shift_expire": "0", "can_mend": "1", "exceed_book_time": "0", "shift_enable_book_today": "1"
+                ]]]]))
+            case "web.whimbrel.usns.reservation.vehicle.seat":
+                return (200, self.jsonData(["code": 0, "body": ["story_count": 1, "row_list": [[
+                    "story_seq": 1, "row_seq": 6,
+                    "left": ["seat_list": [
+                        ["seat_seq": 21, "seat_desc": "21座", "bookable": "1"]
+                    ]]
+                ]]]]))
+            case "web.whimbrel.usns.reservation.vehicle.add":
+                submittedSeats.append(self.queryParam(request, "seat_seq") ?? "")
+                return (200, self.jsonData(["code": 0, "body": [
+                    "order_id": "ORD-IMM",
+                    "prepay": [
+                        "trade_url": "https://pay.bucm.edu.cn/PayPreService/showselect",
+                        "form_data": ["partnerid": "P", "jsonData": "J", "sign": "S"]
+                    ]
+                ]]))
+            default:
+                return (200, self.jsonData(["code": 0, "body": [:]]))
+            }
+        }
+
+        let accA = try await store.saveLogin(slot: .A, session: OfficialSession(sid: "sid-u100-123456", cookie: "sid=sid-u100-123456"))
+        let route = sampleRoute(openAt: Date().addingTimeInterval(-10))
+        try await store.createPlan(
+            mode: .single, seatMode: .auto, seatPreferences: [.largeSpace],
+            accountAId: accA.id, accountBId: nil, route: route,
+            manualSeatA: nil, manualSeatB: nil, startMode: .immediate
+        )
+
+        XCTAssertEqual(submittedSeats, ["21"])
+        XCTAssertEqual(store.plans.count, 1)
+        XCTAssertEqual(store.plans.first?.status, .completed)
+        XCTAssertEqual(store.tasks.first?.status, .paymentPending)
+        let order = try XCTUnwrap(store.tasks.first?.orders.first)
+        XCTAssertEqual(order.orderId, "ORD-IMM")
+        XCTAssertEqual(order.status, .success)
+        XCTAssertTrue(store.paymentHandoff(for: order.id) != nil)
+        XCTAssertTrue(store.statusMessage.contains("预约成功"))
+    }
+
+    @MainActor
+    func testScheduledEarlyGrabWaitsForOfficialOpenThenSubmits() async throws {
+        let (store, _) = makeStore()
+        let openAt = Date().addingTimeInterval(3.0)
+        var submittedSeats: [String] = []
+
+        MockURLProtocol.handler = { request in
+            let service = self.queryParam(request, "service")
+            switch service {
+            case "web.whimbrel.usns.user.info":
+                return (200, self.jsonData(["code": 0, "body": ["user_no": "U100", "real_name": "测试用户", "phone": "13800000001"]]))
+            case "web.whimbrel.usns.fare.detail":
+                return (200, self.jsonData(["code": 0, "body": ["fare": 500]]))
+            case "web.whimbrel.usns.reservation.vehicle.list_shift":
+                // bookingStatus also checks plan.officialOpenAt; once the clock passes
+                // openAt this mock reports an open window.
+                return (200, self.jsonData(["code": 0, "body": ["list": [[
+                    "shift_id": "shift-1", "vehicle_enable_book": "1", "shift_booked_up": "0",
+                    "shift_expire": "0", "can_mend": "1", "exceed_book_time": "0", "shift_enable_book_today": "1"
+                ]]]]))
+            case "web.whimbrel.usns.reservation.vehicle.seat":
+                return (200, self.jsonData(["code": 0, "body": ["story_count": 1, "row_list": [[
+                    "story_seq": 1, "row_seq": 6,
+                    "left": ["seat_list": [
+                        ["seat_seq": 22, "seat_desc": "22座", "bookable": "1"]
+                    ]]
+                ]]]]))
+            case "web.whimbrel.usns.reservation.vehicle.add":
+                submittedSeats.append(self.queryParam(request, "seat_seq") ?? "")
+                return (200, self.jsonData(["code": 0, "body": ["order_id": "ORD-EARLY"]]))
+            default:
+                return (200, self.jsonData(["code": 0, "body": [:]]))
+            }
+        }
+
+        let accA = try await store.saveLogin(slot: .A, session: OfficialSession(sid: "sid-u100-123456", cookie: "sid=sid-u100-123456"))
+        let route = sampleRoute(openAt: openAt)
+        try await store.createPlan(
+            mode: .single, seatMode: .auto, seatPreferences: [.largeSpace],
+            accountAId: accA.id, accountBId: nil, route: route,
+            manualSeatA: nil, manualSeatB: nil
+        )
+
+        XCTAssertEqual(store.plans.count, 1)
+        XCTAssertEqual(store.plans[0].status, .scheduled)
+        XCTAssertEqual(store.plans[0].officialOpenAt.timeIntervalSince(store.plans[0].preflightAt), ShuttleBookingTiming.preflightLeadTime, accuracy: 0.01)
+        XCTAssertTrue(store.tasks.isEmpty)
+        XCTAssertTrue(submittedSeats.isEmpty)
+
+        // Before officialOpenAt: even after preflightAt, executePlan must wait.
+        await store.tick()
+        XCTAssertTrue(submittedSeats.isEmpty)
+        XCTAssertEqual(store.plans.first?.status, .scheduled)
+
+        // After officialOpenAt: next tick submits.
+        try await Task.sleep(nanoseconds: 3_200_000_000)
+        await store.tick()
+
+        XCTAssertEqual(submittedSeats, ["22"])
+        XCTAssertEqual(store.plans.first?.status, .completed)
+        XCTAssertEqual(store.tasks.first?.status, .paymentPending)
+        XCTAssertEqual(store.tasks.first?.orders.first?.orderId, "ORD-EARLY")
+    }
+
+    @MainActor
     func testCrashRecoveryPreservesExistingUnknownAndSeparatesPreparingVsSubmitting() {
         let (store, _) = makeStore()
         let now = Date()
