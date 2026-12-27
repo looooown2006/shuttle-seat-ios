@@ -585,7 +585,7 @@ final class BookingStore: ObservableObject {
             startSiteNum: route.startSiteNum,
             endSiteNum: route.endSiteNum,
             officialOpenAt: openAt,
-            preflightAt: startMode == .immediate ? now : openAt.addingTimeInterval(-ShuttleBookingTiming.preflightLeadTime),
+            preflightAt: startMode == .immediate ? now : openAt.addingTimeInterval(-ShuttleBookingTiming.earlyGrabLeadTime),
             status: .scheduled,
             error: nil,
             createdAt: now,
@@ -627,9 +627,9 @@ final class BookingStore: ObservableObject {
                 setNotice("正在向官方提交预约…")
             case .scheduled:
                 if isBackgroundKeepAliveRunning {
-                    setNotice("提前抢票计划已保存（开放时间 \(BeijingTime.formatDateTime(plan.officialOpenAt))）；后台熄屏保活已开启，开放前 \(Int(ShuttleBookingTiming.preflightLeadTime)) 秒开始预检并自动提交")
+                    setNotice("提前抢票计划已保存（预计开放 \(BeijingTime.formatDateTime(plan.officialOpenAt))）；官方一旦显示已开放就立即提交，发车前约 \(Int(ShuttleBookingTiming.earlyGrabLeadTime / 60)) 分钟开始提前尝试")
                 } else {
-                    setNotice("提前抢票计划已保存；请于 \(BeijingTime.formatDateTime(plan.officialOpenAt)) 前保持 App 在前台亮屏，系统将自动抢票")
+                    setNotice("提前抢票计划已保存；请保持 App 运行，系统将从发车前约 \(Int(ShuttleBookingTiming.earlyGrabLeadTime / 60)) 分钟开始提前尝试，官方一开放就自动提交")
                 }
             }
         }
@@ -941,7 +941,17 @@ final class BookingStore: ObservableObject {
                     return
                 }
                 let remaining = plan.officialOpenAt.timeIntervalSince(now)
-                let delay: TimeInterval = remaining <= 0 ? 0.25 : min(1.0, remaining)
+                let delay: TimeInterval
+                if remaining <= 0 {
+                    // Official should be open now; poll fast.
+                    delay = 0.25
+                } else if remaining <= ShuttleBookingTiming.preflightLeadTime + 1 {
+                    delay = min(1.0, remaining)
+                } else {
+                    // We deliberately start the early-grab window well before the
+                    // predicted opening; keep a light poll cadence until it gets close.
+                    delay = min(ShuttleBookingTiming.earlyPollInterval, remaining)
+                }
                 retryAfter[planId] = now.addingTimeInterval(delay)
                 return
             }
@@ -1464,7 +1474,7 @@ final class BookingStore: ObservableObject {
 
     private func scheduleOpeningReminder(for plan: BookingPlan) {
         guard enableNotifications else { return }
-        let remindAt = plan.officialOpenAt.addingTimeInterval(-180)
+        let remindAt = plan.preflightAt.addingTimeInterval(-60)
         let interval = remindAt.timeIntervalSinceNow
         guard interval >= 1 else { return }
         let content = UNMutableNotificationContent()

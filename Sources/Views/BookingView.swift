@@ -92,9 +92,7 @@ struct BookingView: View {
     /// so it polls and submits as soon as the gateway really reports OPEN.
     private var shouldSubmitImmediately: Bool {
         guard let route = selectedRoute else { return false }
-        let timeReached = route.officialOpenAt.map { Date() >= $0 } ?? false
-        return timeReached
-            && !route.bookingWindowNotOpen
+        return !route.bookingWindowNotOpen
             && !route.bookingWindowClosed
             && route.canBook
             && route.shiftEnableBookToday
@@ -104,11 +102,11 @@ struct BookingView: View {
 
     private var selectedRouteCanAttemptBooking: Bool {
         guard let route = selectedRoute else { return false }
-        return route.canBook
-            && route.shiftEnableBookToday
-            && !route.shiftExpired
-            && !route.shiftBookedUp
-            && !route.bookingWindowClosed
+        guard !route.shiftExpired, !route.shiftBookedUp, !route.bookingWindowClosed else { return false }
+        // While the official side says "not released yet", allow saving an
+        // early-grab plan even if the route row currently reports disabled.
+        if route.bookingWindowNotOpen { return true }
+        return route.canBook && route.shiftEnableBookToday
     }
 
     private var dualAccountReadinessWarning: String? {
@@ -456,7 +454,7 @@ struct BookingView: View {
                     } else if shouldSubmitImmediately {
                         Text("官方当前已开放预约，点击后立即提交；支付仍需在「计划与订单」中手动完成。")
                     } else {
-                        Text("提前抢票：官方开放前 \(Int(ShuttleBookingTiming.preflightLeadTime)) 秒开始预检，开放后自动提交选座；请保持 App 运行。")
+                        Text("提前抢票：发车前约 \(Int(ShuttleBookingTiming.earlyGrabLeadTime / 60)) 分钟开始尝试，官方一显示开放就立即提交选座；早于官方开放时间也会持续重试。")
                     }
                 }
                 .font(.caption)

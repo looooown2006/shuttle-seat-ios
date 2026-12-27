@@ -567,6 +567,94 @@ final class ShuttleSeatTests: XCTestCase {
     }
 
     @MainActor
+    func testEarlyGrabSubmitsWhenOfficialGatewayOpensBeforeTwentyMinutePoint() async throws {
+        let (store, _) = makeStore()
+        let openAt = Date().addingTimeInterval(600) // 10 minutes before departure-minus-20-minutes
+        var submittedSeats: [String] = []
+
+        MockURLProtocol.handler = { request in
+            let service = self.queryParam(request, "service")
+            switch service {
+            case "web.whimbrel.usns.user.info":
+                return (200, self.jsonData(["code": 0, "body": ["user_no": "U100", "real_name": "测试用户", "phone": "13800000001"]]))
+            case "web.whimbrel.usns.fare.detail":
+                return (200, self.jsonData(["code": 0, "body": ["fare": 500]]))
+            case "web.whimbrel.usns.reservation.vehicle.list_shift":
+                // Official website opens the window early. Even though local time is
+                // still before departure-20-minutes, booking must proceed now.
+                return (200, self.jsonData(["code": 0, "body": ["list": [[
+                    "shift_id": "shift-1", "vehicle_enable_book": "1", "shift_booked_up": "0",
+                    "shift_expire": "0", "can_mend": "1", "exceed_book_time": "0", "shift_enable_book_today": "1"
+                ]]]]))
+            case "web.whimbrel.usns.reservation.vehicle.seat":
+                return (200, self.jsonData(["code": 0, "body": ["story_count": 1, "row_list": [[
+                    "story_seq": 1, "row_seq": 6,
+                    "left": ["seat_list": [
+                        ["seat_seq": 21, "seat_desc": "21座", "bookable": "1"]
+                    ]]
+                ]]]]))
+            case "web.whimbrel.usns.reservation.vehicle.add":
+                submittedSeats.append(self.queryParam(request, "seat_seq") ?? "")
+                return (200, self.jsonData(["code": 0, "body": ["order_id": "ORD-EARLY-OPEN"]]))
+            default:
+                return (200, self.jsonData(["code": 0, "body": [:]]))
+            }
+        }
+
+        let accA = try await store.saveLogin(slot: .A, session: OfficialSession(sid: "sid-u100-123456", cookie: "sid=sid-u100-123456"))
+        let route = sampleRoute(openAt: openAt)
+        try await store.createPlan(
+            mode: .single, seatMode: .auto, seatPreferences: [.largeSpace],
+            accountAId: accA.id, accountBId: nil, route: route,
+            manualSeatA: nil, manualSeatB: nil
+        )
+
+        XCTAssertEqual(submittedSeats, ["21"])
+        XCTAssertEqual(store.plans.first?.status, .completed)
+        XCTAssertEqual(store.tasks.first?.orders.first?.orderId, "ORD-EARLY-OPEN")
+        // Proof it was submitted before the calculated departure-minus-20-minutes point.
+        XCTAssertGreaterThan(openAt.timeIntervalSinceNow, 300)
+    }
+
+    @MainActor
+    func testEarlyGrabKeepsPollingWhenOfficialStillLockedBeforeTwentyMinutes() async throws {
+        let (store, _) = makeStore()
+        let openAt = Date().addingTimeInterval(600)
+        var submitted = false
+
+        MockURLProtocol.handler = { request in
+            let service = self.queryParam(request, "service")
+            switch service {
+            case "web.whimbrel.usns.user.info":
+                return (200, self.jsonData(["code": 0, "body": ["user_no": "U100", "real_name": "测试用户", "phone": "13800000001"]]))
+            case "web.whimbrel.usns.reservation.vehicle.list_shift":
+                return (200, self.jsonData(["code": 0, "body": ["list": [[
+                    "shift_id": "shift-1", "vehicle_enable_book": "0", "shift_booked_up": "0",
+                    "shift_expire": "0", "can_mend": "2", "exceed_book_time": "2", "shift_enable_book_today": "2"
+                ]]]]))
+            case "web.whimbrel.usns.reservation.vehicle.add":
+                submitted = true
+                return (200, self.jsonData(["code": 0, "body": ["order_id": "SHOULD-NOT-HAPPEN"]]))
+            default:
+                return (200, self.jsonData(["code": 0, "body": [:]]))
+            }
+        }
+
+        let accA = try await store.saveLogin(slot: .A, session: OfficialSession(sid: "sid-u100-123456", cookie: "sid=sid-u100-123456"))
+        let route = sampleRoute(openAt: openAt)
+        try await store.createPlan(
+            mode: .single, seatMode: .auto, seatPreferences: [.largeSpace],
+            accountAId: accA.id, accountBId: nil, route: route,
+            manualSeatA: nil, manualSeatB: nil
+        )
+
+        XCTAssertFalse(submitted)
+        XCTAssertEqual(store.plans.count, 1)
+        XCTAssertEqual(store.plans.first?.status, .scheduled)
+        XCTAssertTrue(store.tasks.isEmpty)
+    }
+
+    @MainActor
     func testScheduledEarlyGrabWaitsForOfficialOpenThenSubmits() async throws {
         let (store, _) = makeStore()
         let openAt = Date().addingTimeInterval(3.0)
@@ -580,8 +668,14 @@ final class ShuttleSeatTests: XCTestCase {
             case "web.whimbrel.usns.fare.detail":
                 return (200, self.jsonData(["code": 0, "body": ["fare": 500]]))
             case "web.whimbrel.usns.reservation.vehicle.list_shift":
-                // bookingStatus also checks plan.officialOpenAt; once the clock passes
-                // openAt this mock reports an open window.
+                // Before official open the gateway reports the shift as locked;
+                // after openAt it reports an open window.
+                if Date() < openAt {
+                    return (200, self.jsonData(["code": 0, "body": ["list": [[
+                        "shift_id": "shift-1", "vehicle_enable_book": "0", "shift_booked_up": "0",
+                        "shift_expire": "0", "can_mend": "2", "exceed_book_time": "2", "shift_enable_book_today": "2"
+                    ]]]]))
+                }
                 return (200, self.jsonData(["code": 0, "body": ["list": [[
                     "shift_id": "shift-1", "vehicle_enable_book": "1", "shift_booked_up": "0",
                     "shift_expire": "0", "can_mend": "1", "exceed_book_time": "0", "shift_enable_book_today": "1"
@@ -611,7 +705,7 @@ final class ShuttleSeatTests: XCTestCase {
 
         XCTAssertEqual(store.plans.count, 1)
         XCTAssertEqual(store.plans[0].status, .scheduled)
-        XCTAssertEqual(store.plans[0].officialOpenAt.timeIntervalSince(store.plans[0].preflightAt), ShuttleBookingTiming.preflightLeadTime, accuracy: 0.01)
+        XCTAssertEqual(store.plans[0].officialOpenAt.timeIntervalSince(store.plans[0].preflightAt), ShuttleBookingTiming.earlyGrabLeadTime, accuracy: 0.01)
         XCTAssertTrue(store.tasks.isEmpty)
         XCTAssertTrue(submittedSeats.isEmpty)
 

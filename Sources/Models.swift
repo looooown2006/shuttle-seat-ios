@@ -29,8 +29,13 @@ enum BookingStartMode: String {
 }
 
 enum ShuttleBookingTiming {
-    /// Start checking the official booking window this many seconds before the calculated opening.
+    /// Start the early-grab plan this long before the calculated official opening
+    /// (i.e. 10 minutes earlier than the usual departure-minus-20-minutes point).
+    static let earlyGrabLeadTime: TimeInterval = 10 * 60
+    /// Near the predicted opening, use second-level polling before switching to fast polling.
     static let preflightLeadTime: TimeInterval = 5
+    /// While still far from the official opening, poll the official gateway this often.
+    static let earlyPollInterval: TimeInterval = 5
 }
 
 enum BookingMode: String, Codable, CaseIterable {
@@ -116,11 +121,11 @@ struct RouteShift: Codable, Identifiable, Equatable {
     let shiftBookedUp: Bool
 
     var statusText: String {
-        if !canBook { return "官方已禁用" }
-        if shiftBookedUp { return "已约满" }
         if shiftExpired { return "已过期" }
+        if shiftBookedUp { return "已约满" }
         if bookingWindowClosed { return "预约窗口已关闭" }
         if bookingWindowNotOpen { return "等待官方开放" }
+        if !canBook { return "官方已禁用" }
         if !shiftEnableBookToday { return "今日不可约" }
         return "可预约 / 开放前复核"
     }

@@ -755,19 +755,28 @@ final class OfficialClient {
         let canMend = stringValue(shift["can_mend"]) ?? ""
         let exceeds = stringValue(shift["exceed_book_time"]) ?? ""
         if !canMend.isEmpty { plan.canMendCode = canMend }
-        let waitingForPlanned = Date() < plan.officialOpenAt
+        let beforePlannedOpening = Date() < plan.officialOpenAt
 
         if expired { throw GatewayError("官方班次已过期，未提交预约", code: "SHIFT_EXPIRED") }
-        if bookedUp { throw GatewayError("官方班次已约满，未提交预约", code: "SHIFT_BOOKED_UP") }
+        if bookedUp {
+            // Before the predicted opening the official side may temporarily
+            // report no sellable inventory. Treat that as waiting so an early
+            // grab can keep trying instead of failing at the first probe.
+            if beforePlannedOpening { return .waiting }
+            throw GatewayError("官方班次已约满，未提交预约", code: "SHIFT_BOOKED_UP")
+        }
         if !enabled || (stringValue(shift["shift_enable_book_today"]) ?? "1") == "2" {
+            if beforePlannedOpening { return .waiting }
             throw GatewayError("官方当前未开放或已禁止该班次预约，未提交预约", code: "BOOKING_NOT_ALLOWED")
         }
         if canMend == "2" && exceeds == "2" {
-            if waitingForPlanned { return .waiting }
+            if beforePlannedOpening { return .waiting }
             throw GatewayError("官方班次预约窗口已关闭，未提交预约", code: "BOOKING_WINDOW_CLOSED")
         }
         if canMend == "2" && exceeds == "1" { return .waiting }
-        if waitingForPlanned { return .waiting }
+        // Deliberately do NOT block on Date() < plan.officialOpenAt here. The
+        // official gateway is authoritative: if it already reports OPEN before
+        // the calculated departure-minus-20-minutes point, submit immediately.
         if canMend == "2" && !["1", "2"].contains(exceeds) {
             throw GatewayError("官方当前未开放或已禁止该班次预约，未提交预约", code: "BOOKING_NOT_ALLOWED")
         }
@@ -948,9 +957,18 @@ final class OfficialClient {
         }
         let leaveTime = stringValue(item["shift_leave_time"]) ?? depart
         let openDate = BeijingTime.plannedOpeningDate(date: date, depart: leaveTime)
-        let waitingForPlanned = openDate.map { Date() < $0 } ?? false
+        let beforePlannedOpening = openDate.map { Date() < $0 } ?? false
         let canMend = stringValue(item["can_mend"]) ?? ""
         let exceeds = stringValue(item["exceed_book_time"]) ?? ""
+        let shiftEnableBookToday = (stringValue(item["shift_enable_book_today"]) ?? "1") != "2"
+        let vehicleEnableBook = stringValue(item["vehicle_enable_book"]) == "1"
+        // Early-grab support: trust the official state when it already reports
+        // open before departure-minus-20-minutes. Locally-clock-based waiting is
+        // only a fallback for ambiguous "not yet released" payloads.
+        let awaitingOfficialRelease = (canMend == "2" && ["1", "2"].contains(exceeds))
+        let temporaryDisabled = beforePlannedOpening && (!vehicleEnableBook || !shiftEnableBookToday)
+        let bookingWindowNotOpen = awaitingOfficialRelease || temporaryDisabled
+        let bookingWindowClosed = !beforePlannedOpening && canMend == "2" && exceeds == "2"
         let vehicleName = stringValue(item["vehicle_name"]) ?? startItem.name
 
         return RouteShift(
@@ -971,11 +989,11 @@ final class OfficialClient {
             endSiteNum: endItem.siteNum,
             vehicleName: vehicleName,
             availableCount: intValue(item["vehicle_avail_book_count"]) ?? 0,
-            canBook: stringValue(item["vehicle_enable_book"]) == "1",
+            canBook: vehicleEnableBook,
             officialOpenAt: openDate,
-            bookingWindowNotOpen: waitingForPlanned || (canMend == "2" && exceeds == "1"),
-            bookingWindowClosed: !waitingForPlanned && canMend == "2" && exceeds == "2",
-            shiftEnableBookToday: (stringValue(item["shift_enable_book_today"]) ?? "1") != "2",
+            bookingWindowNotOpen: bookingWindowNotOpen,
+            bookingWindowClosed: bookingWindowClosed,
+            shiftEnableBookToday: shiftEnableBookToday,
             shiftExpired: stringValue(item["shift_expire"]) == "1",
             shiftBookedUp: stringValue(item["shift_booked_up"]) == "1"
         )
