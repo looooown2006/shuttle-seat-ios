@@ -81,6 +81,8 @@ final class BookingStore: ObservableObject {
     private var runningPlanIds = Set<String>()
     private var retryAfter: [String: Date] = [:]
     private var loginSeq: [AccountSlot: Int] = [:]
+    private var verifySeq: [AccountSlot: Int] = [:]
+    private var hasPendingLogoutPersist = false
     private var lastShuttleAutoHealAt: Date?
     private static let shuttleAutoHealCooldown: TimeInterval = 300
 
@@ -160,18 +162,35 @@ final class BookingStore: ObservableObject {
         authProvider?.updateWebVPNCookieIfRefreshed(newCookieHeader)
     }
 
-    func saveOfficialCookieIfRefreshed(accountId: String, newCookieHeader: String) {
-        guard let existing = session(for: accountId) else { return }
+    private func updateWebVPNCookieIfRefreshed(_ newCookieHeader: String, expectedRevision: UUID?) {
+        if let webVPN = authProvider as? WebVPNStore, let expectedRevision {
+            webVPN.updateWebVPNCookieIfRefreshed(newCookieHeader, expectedRevision: expectedRevision)
+        } else {
+            authProvider?.updateWebVPNCookieIfRefreshed(newCookieHeader)
+        }
+    }
+
+    func saveOfficialCookieIfRefreshed(accountId: String, newCookieHeader: String, expectedCookie: String) {
+        guard let existing = session(for: accountId), existing.cookie == expectedCookie else { return }
         let cleaned = newCookieHeader.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, cleaned != existing.cookie,
               let parsed = try? OfficialClient.parseSessionInput(cleaned) else { return }
-        try? keychain.save(parsed, key: "session:\(accountId)")
+        do {
+            try keychain.save(parsed, key: "session:\(accountId)")
+            if let slot = accounts.first(where: { $0.id == accountId })?.slot {
+                verifySeq[slot] = (verifySeq[slot] ?? 0) + 1
+            }
+        } catch {
+            // Best-effort opportunistic refresh write; do not advance verifySeq on failure.
+        }
     }
 
     func saveLogin(slot: AccountSlot, session: OfficialSession) async throws -> AccountRecord {
         let seq = (loginSeq[slot] ?? 0) + 1
         loginSeq[slot] = seq
+        verifySeq[slot] = (verifySeq[slot] ?? 0) + 1
         let vpnCookie = activeWebVPNCookie
+        let expectedWebVPNRevision = (authProvider as? WebVPNStore)?.webVPNCookieRevision
         var latestSession = session
         let record = try await client.fetchUserInfo(
             session: session,
@@ -179,7 +198,7 @@ final class BookingStore: ObservableObject {
             viaWebVPN: vpnCookie != nil,
             webVPNCookieHeader: vpnCookie,
             onWebVPNCookiesRefreshed: { [weak self] merged in
-                Task { @MainActor in self?.updateWebVPNCookieIfRefreshed(merged) }
+                Task { @MainActor in self?.updateWebVPNCookieIfRefreshed(merged, expectedRevision: expectedWebVPNRevision) }
             },
             onOfficialCookiesRefreshed: { merged in
                 if let parsed = try? OfficialClient.parseSessionInput(merged) {
@@ -187,14 +206,31 @@ final class BookingStore: ObservableObject {
                 }
             }
         )
-        guard loginSeq[slot] == seq else { return record }
-        try keychain.save(latestSession, key: "session:\(record.id)")
+        guard loginSeq[slot] == seq else {
+            throw GatewayError("账号 \(slot.rawValue) 登录状态已变更，请重试")
+        }
+        let sessionKey = "session:\(record.id)"
+        let previousSession = self.session(for: record.id)
+        let previousAccounts = accounts
+        try keychain.save(latestSession, key: sessionKey)
         accounts.removeAll { $0.slot == slot || $0.id == record.id }
         accounts.append(record)
         accounts.sort { $0.slot.rawValue < $1.slot.rawValue }
-        if saveState() {
-            setNotice("账号 \(slot.rawValue)（\(record.displayName)）登录成功")
+        guard saveState() else {
+            accounts = previousAccounts
+            if let previousSession {
+                do {
+                    try keychain.save(previousSession, key: sessionKey)
+                } catch {
+                    throw GatewayError("账号 \(slot.rawValue) 状态保存失败且旧会话回滚失败，请重新登录")
+                }
+            } else {
+                keychain.delete(key: sessionKey)
+            }
+            throw GatewayError("账号 \(slot.rawValue) 状态保存失败，请重试")
         }
+        verifySeq[slot] = (verifySeq[slot] ?? 0) + 1
+        setNotice("账号 \(slot.rawValue)（\(record.displayName)）登录成功")
         return record
     }
 
@@ -212,12 +248,24 @@ final class BookingStore: ObservableObject {
 
     func logout(slot: AccountSlot) {
         loginSeq[slot] = (loginSeq[slot] ?? 0) + 1
+        verifySeq[slot] = (verifySeq[slot] ?? 0) + 1
         keychain.delete(key: "session:official-\(slot.rawValue)")
         if let acc = account(for: slot) {
             keychain.delete(key: "session:\(acc.id)")
             accounts.removeAll { $0.id == acc.id }
-            if saveState() {
+            if saveState() || saveState() {
+                hasPendingLogoutPersist = false
                 setNotice("账号 \(slot.rawValue) 已退出")
+            } else {
+                hasPendingLogoutPersist = true
+                setNotice("账号 \(slot.rawValue) 会话已清除，但账号列表保存失败，请重试", error: true)
+            }
+        } else if hasPendingLogoutPersist {
+            if saveState() {
+                hasPendingLogoutPersist = false
+                setNotice("账号 \(slot.rawValue) 已退出")
+            } else {
+                setNotice("账号 \(slot.rawValue) 账号列表保存失败，请重试", error: true)
             }
         }
     }
@@ -236,47 +284,68 @@ final class BookingStore: ObservableObject {
             throw GatewayError("账号 \(slot.rawValue) 未登录")
         }
         let seq = loginSeq[slot] ?? 0
-        var vpnCookie = activeWebVPNCookie
+        let expectedVerifySeq = verifySeq[slot] ?? 0
 
-        func fetchLive(_ current: OfficialSession) async throws -> AccountRecord {
-            try await client.fetchUserInfo(
+        func fetchLive(_ current: OfficialSession) async throws -> (record: AccountRecord, refreshedCookie: String?) {
+            let attemptVPNCookie = activeWebVPNCookie
+            let attemptVPNRevision = (authProvider as? WebVPNStore)?.webVPNCookieRevision
+            var attemptOfficialCookie: String?
+            let record = try await client.fetchUserInfo(
                 session: current,
                 slot: slot,
-                viaWebVPN: vpnCookie != nil,
-                webVPNCookieHeader: vpnCookie,
+                viaWebVPN: attemptVPNCookie != nil,
+                webVPNCookieHeader: attemptVPNCookie,
                 onWebVPNCookiesRefreshed: { [weak self] merged in
-                    Task { @MainActor in self?.updateWebVPNCookieIfRefreshed(merged) }
+                    Task { @MainActor in self?.updateWebVPNCookieIfRefreshed(merged, expectedRevision: attemptVPNRevision) }
                 },
-                onOfficialCookiesRefreshed: { [weak self] merged in
-                    Task { @MainActor in self?.saveOfficialCookieIfRefreshed(accountId: existing.id, newCookieHeader: merged) }
+                onOfficialCookiesRefreshed: { merged in
+                    attemptOfficialCookie = merged
                 }
             )
+            return (record, attemptOfficialCookie)
         }
 
-        let live: AccountRecord
+        var didRecoverWebVPN = false
+        var didRecoverShuttle = false
         var renewedShuttleSession: OfficialSession?
-        do {
-            live = try await fetchLive(sess)
-        } catch let error as GatewayError where Self.isShuttleAuthExpired(error) {
-            if error.code == "WEBVPN_AUTH_REQUIRED",
-               let authProvider,
-               await authProvider.verifyWebVPNSession() {
-                vpnCookie = activeWebVPNCookie
-                live = try await fetchLive(sess)
-            } else {
+        let live: AccountRecord
+        let pendingOfficialCookie: String?
+        while true {
+            do {
+                let fetched = try await fetchLive(sess)
+                live = fetched.record
+                pendingOfficialCookie = fetched.refreshedCookie
+                break
+            } catch let error as GatewayError where Self.isShuttleAuthExpired(error) {
+                guard (loginSeq[slot] ?? 0) == seq,
+                      (verifySeq[slot] ?? 0) == expectedVerifySeq else { throw error }
+                if error.code == "WEBVPN_AUTH_REQUIRED" {
+                    guard !didRecoverWebVPN else { throw error }
+                    didRecoverWebVPN = true
+                    guard let authProvider, await authProvider.verifyWebVPNSession() else {
+                        throw error
+                    }
+                    guard (loginSeq[slot] ?? 0) == seq,
+                          (verifySeq[slot] ?? 0) == expectedVerifySeq else { throw error }
+                    continue
+                }
+                guard !didRecoverShuttle else { throw error }
+                didRecoverShuttle = true
                 // The shuttle sid has an absolute TTL. Retry through CAS SSO
                 // (`web.user.sso_login`) so a valid TGC/password can mint a new sid
                 // without asking the user to scan the shuttle WeChat QR again.
                 guard let renewed = await acquireShuttleSSOSession(for: existing, existingSession: sess) else {
                     throw error
                 }
+                guard (loginSeq[slot] ?? 0) == seq,
+                      (verifySeq[slot] ?? 0) == expectedVerifySeq else { throw error }
                 sess = renewed
                 renewedShuttleSession = renewed
                 setNotice("账号 \(slot.rawValue) 会话已过期，正在通过 CAS 自动重登…")
-                live = try await fetchLive(sess)
             }
         }
         guard (loginSeq[slot] ?? 0) == seq,
+              (verifySeq[slot] ?? 0) == expectedVerifySeq,
               let idx = accounts.firstIndex(where: { $0.id == existing.id && $0.slot == slot && $0.userNo == existing.userNo }) else {
             if account(for: slot) != nil {
                 throw GatewayError("账号 \(slot.rawValue) 登录状态已变更，请重新验证")
@@ -286,19 +355,55 @@ final class BookingStore: ObservableObject {
         guard live.userNo == existing.userNo else {
             throw GatewayError("会话对应账号已变更，请重新登录")
         }
-        if let renewedShuttleSession {
+        let sessionKey = "session:\(existing.id)"
+        let previousSession = self.session(for: existing.id)
+        var didSaveSession = false
+        var didRenewShuttle = false
+        if var renewed = renewedShuttleSession {
+            if let pendingOfficialCookie,
+               let parsed = try? OfficialClient.parseSessionInput(pendingOfficialCookie) {
+                renewed = parsed
+            }
             do {
-                try keychain.save(renewedShuttleSession, key: "session:\(existing.id)")
-                setNotice("账号 \(slot.rawValue) 已通过 CAS 免扫码自动重登")
+                try keychain.save(renewed, key: sessionKey)
+                didSaveSession = true
+                didRenewShuttle = true
             } catch {
                 DebugLog.error("SHUTTLE", "failed to persist CAS-refreshed shuttle session")
+                throw error
+            }
+        } else if let pendingOfficialCookie {
+            let cleaned = pendingOfficialCookie.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty,
+               cleaned != sess.cookie,
+               let parsed = try? OfficialClient.parseSessionInput(cleaned) {
+                try keychain.save(parsed, key: sessionKey)
+                didSaveSession = true
             }
         }
+        let previousAccount = accounts[idx]
         accounts[idx].displayName = live.displayName
         accounts[idx].phone = live.phone
-        let updated = accounts[idx]
-        saveState()
-        return updated
+        guard saveState() else {
+            accounts[idx] = previousAccount
+            if didSaveSession {
+                if let previousSession {
+                    do {
+                        try keychain.save(previousSession, key: sessionKey)
+                    } catch {
+                        throw GatewayError("账号 \(slot.rawValue) 状态保存失败且旧会话回滚失败，请重新登录")
+                    }
+                } else {
+                    keychain.delete(key: sessionKey)
+                }
+            }
+            throw GatewayError("账号 \(slot.rawValue) 状态保存失败，请重试")
+        }
+        verifySeq[slot] = (verifySeq[slot] ?? 0) + 1
+        if didRenewShuttle {
+            setNotice("账号 \(slot.rawValue) 已通过 CAS 免扫码自动重登")
+        }
+        return accounts[idx]
     }
 
     private static func isShuttleAuthExpired(_ error: GatewayError) -> Bool {
@@ -602,7 +707,7 @@ final class BookingStore: ObservableObject {
                 Task { @MainActor in self?.updateWebVPNCookieIfRefreshed(merged) }
             },
             onOfficialCookiesRefreshed: { [weak self] merged in
-                Task { @MainActor in self?.saveOfficialCookieIfRefreshed(accountId: accountAId, newCookieHeader: merged) }
+                Task { @MainActor in self?.saveOfficialCookieIfRefreshed(accountId: accountAId, newCookieHeader: merged, expectedCookie: sessA.cookie) }
             }
         )
         for index in plan.accountIds.indices {
@@ -676,7 +781,7 @@ final class BookingStore: ObservableObject {
                 Task { @MainActor in self?.updateWebVPNCookieIfRefreshed(merged) }
             },
             onOfficialCookiesRefreshed: { [weak self] merged in
-                Task { @MainActor in self?.saveOfficialCookieIfRefreshed(accountId: sessionAccountId, newCookieHeader: merged) }
+                Task { @MainActor in self?.saveOfficialCookieIfRefreshed(accountId: sessionAccountId, newCookieHeader: merged, expectedCookie: session.cookie) }
             }
         )
 
@@ -715,6 +820,7 @@ final class BookingStore: ObservableObject {
         guard let idx = tasks.firstIndex(where: {
             $0.id == taskId && ($0.status == .resultUnknown || $0.orders.contains { $0.status == .unknown })
         }) else { return }
+        let previousTask = tasks[idx]
         let now = Date()
         for j in tasks[idx].orders.indices where tasks[idx].orders[j].status == .unknown {
             tasks[idx].orders[j].status = .failed
@@ -726,6 +832,9 @@ final class BookingStore: ObservableObject {
         tasks[idx].updatedAt = now
         if saveState() {
             setNotice("已标记核对完成，现在可为该班次重新创建计划")
+        } else {
+            tasks[idx] = previousTask
+            setNotice("核对状态保存失败，请重试", error: true)
         }
     }
 
@@ -992,7 +1101,7 @@ final class BookingStore: ObservableObject {
                     webVPNCookieHeader: planVPNCookie,
                     onWebVPNCookiesRefreshed: onPlanVPNRefreshed,
                     onOfficialCookiesRefreshed: { [weak self] merged in
-                        Task { @MainActor in self?.saveOfficialCookieIfRefreshed(accountId: acc.id, newCookieHeader: merged) }
+                        Task { @MainActor in self?.saveOfficialCookieIfRefreshed(accountId: acc.id, newCookieHeader: merged, expectedCookie: sess.cookie) }
                     }
                 )
                 guard prepared.userNo == acc.userNo else {
@@ -1180,7 +1289,7 @@ final class BookingStore: ObservableObject {
                             webVPNCookieHeader: planVPNCookie,
                             onWebVPNCookiesRefreshed: onPlanVPNRefreshed,
                             onOfficialCookiesRefreshed: { [weak self] merged in
-                                Task { @MainActor in self?.saveOfficialCookieIfRefreshed(accountId: liveAcc.id, newCookieHeader: merged) }
+                                Task { @MainActor in self?.saveOfficialCookieIfRefreshed(accountId: liveAcc.id, newCookieHeader: merged, expectedCookie: liveSess.cookie) }
                             }
                         )
                         orderRecord.status = .success

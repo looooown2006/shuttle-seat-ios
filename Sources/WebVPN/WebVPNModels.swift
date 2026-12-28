@@ -129,13 +129,14 @@ enum WebVPNURLRewriter {
         guard ["http", "https"].contains(scheme),
               !host.isEmpty,
               host.utf8.count <= 253,
-              host.range(of: "^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$", options: .regularExpression) != nil,
+              host.range(of: "^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\\z", options: .regularExpression) != nil,
               host.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({
                   !$0.isEmpty && $0.utf8.count <= 63 && !$0.hasPrefix("-") && !$0.hasSuffix("-")
               }),
               port.map({ (1...65535).contains($0) }) ?? true,
               path.hasPrefix("/"),
-              let encodedPath = encodeComponent(path, allowedCharacters: .urlPathAllowed) else { return nil }
+              let normalizedPath = normalizeTargetPath(path),
+              let encodedPath = encodeComponent(normalizedPath, allowedCharacters: .urlPathAllowed) else { return nil }
 
         var components = URLComponents(string: origin)
         let proxyScheme = port.map { "\(scheme)-\($0)" } ?? scheme
@@ -152,6 +153,30 @@ enum WebVPNURLRewriter {
             return proxyURL(host: target.rawValue)!
         }
         return URL(string: "https://\(target.rawValue)/")!
+    }
+
+    private static func normalizeTargetPath(_ path: String) -> String? {
+        let stripped = path.dropFirst()
+        let parts = stripped.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        var stack: [String] = []
+        var trailingSlash = false
+        for raw in parts {
+            guard let decoded = raw.removingPercentEncoding else { return nil }
+            if decoded == "." {
+                trailingSlash = true
+            } else if decoded == ".." {
+                if !stack.isEmpty { stack.removeLast() }
+                trailingSlash = true
+            } else {
+                stack.append(raw)
+                trailingSlash = false
+            }
+        }
+        var joined = "/" + stack.joined(separator: "/")
+        if trailingSlash && !joined.hasSuffix("/") {
+            joined += "/"
+        }
+        return joined
     }
 
     private static func encodeComponent(_ value: String, allowedCharacters: CharacterSet) -> String? {

@@ -651,7 +651,7 @@ struct BookingView: View {
                     Task { @MainActor in store.updateWebVPNCookieIfRefreshed(merged) }
                 },
                 onOfficialCookiesRefreshed: { merged in
-                    Task { @MainActor in store.saveOfficialCookieIfRefreshed(accountId: selectedAccountAId, newCookieHeader: merged) }
+                    Task { @MainActor in store.saveOfficialCookieIfRefreshed(accountId: selectedAccountAId, newCookieHeader: merged, expectedCookie: session.cookie) }
                 }
             )
             guard currentSeq == routeRequestSeq else { return }
@@ -715,7 +715,7 @@ struct BookingView: View {
                     Task { @MainActor in store.updateWebVPNCookieIfRefreshed(merged) }
                 },
                 onOfficialCookiesRefreshed: { merged in
-                    Task { @MainActor in store.saveOfficialCookieIfRefreshed(accountId: selectedAccountAId, newCookieHeader: merged) }
+                    Task { @MainActor in store.saveOfficialCookieIfRefreshed(accountId: selectedAccountAId, newCookieHeader: merged, expectedCookie: session.cookie) }
                 }
             )
             guard currentSeq == seatRequestSeq else { return }

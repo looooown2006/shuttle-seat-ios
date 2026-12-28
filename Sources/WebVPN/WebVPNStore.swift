@@ -14,7 +14,7 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
     @Published private(set) var workflowHealth: ServiceHealthSnapshot.ProbeState = .idle
     @Published private(set) var isProbingServices = false
     @Published private(set) var lastHealthCheckAt: Date?
-    /// Non-secret tail of the optional CAS auto-login credential (shown in Settings).
+    /// Username of the optional CAS auto-login credential (shown in Settings).
     @Published private(set) var casAutoLoginUsername: String?
 
     let client: WebVPNClient
@@ -26,8 +26,14 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
     private static let networkRetryCooldown: TimeInterval = 15
     private var keepAliveTimer: Timer?
     private var refreshTask: Task<Bool, Never>?
-    private var sessionRevision = UUID()
+    private(set) var sessionRevision = UUID()
+    private(set) var webVPNCookieRevision = UUID()
+    private(set) var visitorSessionRevision = UUID()
+    private var sessionIdentityRevision = UUID()
     private var healthRevision = UUID()
+    private var casCredentialRevision = UUID()
+    private var casCookieRevision = UUID()
+    private var pendingCASCookieHeader: (header: String, identityRevision: UUID)?
     private var lastRefreshAttemptAt: Date?
     private var lastRefreshSucceeded = false
     private var lastRefreshFailedDueToNetwork = false
@@ -79,6 +85,8 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
         }
         do {
             try vault.save(normalizedSession, key: Self.webVPNSessionKey)
+            sessionIdentityRevision = UUID()
+            pendingCASCookieHeader = nil
             invalidateSessionWork()
             webVPNSession = normalizedSession
             setNotice("WebVPN 登录已保存")
@@ -89,6 +97,8 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
 
     func logoutWebVPN() {
         vault.delete(key: Self.webVPNSessionKey)
+        sessionIdentityRevision = UUID()
+        pendingCASCookieHeader = nil
         invalidateSessionWork()
         webVPNSession = nil
         setNotice("WebVPN 已退出")
@@ -108,6 +118,8 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
             try vault.save(credential, key: Self.casCredentialKey)
             casCredential = credential
             casAutoLoginUsername = user
+            casCredentialRevision = UUID()
+            invalidateSessionWork(invalidateCookie: false)
             setNotice("CAS 自动重登凭据已加密保存")
             return true
         } catch {
@@ -120,27 +132,52 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
         vault.delete(key: Self.casCredentialKey)
         casCredential = nil
         casAutoLoginUsername = nil
+        casCredentialRevision = UUID()
+        invalidateSessionWork(invalidateCookie: false)
         setNotice("已关闭 CAS 自动重登")
     }
 
     /// Obtain a fresh shuttle `sid` without the WeChat QR page by exchanging a
     /// CAS service ticket for zhhq through the official `web.user.sso_login`.
     func acquireShuttleSSOSession() async -> ShuttleSSOSession? {
+        let identityRevision = sessionIdentityRevision
+        let credRevision = casCredentialRevision
+        let cookieRevision = casCookieRevision
         let cas = CASReauthClient()
+        let initialCASHeader = (pendingCASCookieHeader?.identityRevision == sessionIdentityRevision ? pendingCASCookieHeader?.header : nil)
+            ?? webVPNSession?.casCookieHeader
         guard let result = await cas.acquireShuttleSession(
-            existingCASHeader: webVPNSession?.casCookieHeader,
+            existingCASHeader: initialCASHeader,
             credential: casCredential
         ) else { return nil }
+        guard sessionIdentityRevision == identityRevision,
+              casCredentialRevision == credRevision,
+              !Task.isCancelled else { return nil }
         if var session = webVPNSession,
+           casCookieRevision == cookieRevision,
            !result.casCookieHeader.isEmpty,
-           session.casCookieHeader != result.casCookieHeader {
-            session.casCookieHeader = result.casCookieHeader
-            do {
-                try vault.save(session, key: Self.webVPNSessionKey)
-                webVPNSession = session
-            } catch {
-                // The refreshed ticket itself is still usable for this response;
-                // persistence will be retried on the next normal save.
+           let expectedUser = session.username?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expectedUser.isEmpty,
+           result.userId?.trimmingCharacters(in: .whitespacesAndNewlines) == expectedUser {
+            let effectiveCAS = (pendingCASCookieHeader?.identityRevision == identityRevision ? pendingCASCookieHeader?.header : nil)
+                ?? session.casCookieHeader
+            if result.casCookieHeader != effectiveCAS {
+                if result.casCookieHeader == session.casCookieHeader {
+                    pendingCASCookieHeader = nil
+                    casCookieRevision = UUID()
+                } else {
+                    session.casCookieHeader = result.casCookieHeader
+                    do {
+                        try vault.save(session, key: Self.webVPNSessionKey)
+                        pendingCASCookieHeader = nil
+                        casCookieRevision = UUID()
+                        webVPNSession = session
+                    } catch {
+                        // Retain the refreshed CAS header as the effective CAS cookie until persisted.
+                        pendingCASCookieHeader = (header: result.casCookieHeader, identityRevision: identityRevision)
+                        casCookieRevision = UUID()
+                    }
+                }
             }
         }
         return result
@@ -156,6 +193,7 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
         normalizedSession.lastRefreshedAt = Date()
         do {
             try vault.save(normalizedSession, key: Self.visitorSessionKey)
+            visitorSessionRevision = UUID()
             visitorSession = normalizedSession
             setNotice("访客登录已保存")
         } catch {
@@ -164,6 +202,11 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
     }
 
     func updateVisitorCookieIfRefreshed(_ newCookieHeader: String) {
+        updateVisitorCookieIfRefreshed(newCookieHeader, expectedRevision: visitorSessionRevision)
+    }
+
+    func updateVisitorCookieIfRefreshed(_ newCookieHeader: String, expectedRevision: UUID) {
+        guard visitorSessionRevision == expectedRevision else { return }
         guard var session = visitorSession else { return }
         let cookieHeader = WebVPNClient.normalizeCookieHeader(newCookieHeader)
         guard !cookieHeader.isEmpty, cookieHeader != session.cookieHeader else { return }
@@ -171,6 +214,7 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
         session.lastRefreshedAt = Date()
         do {
             try vault.save(session, key: Self.visitorSessionKey)
+            visitorSessionRevision = UUID()
             visitorSession = session
         } catch {
             setNotice("访客会话保存失败，请重试", error: true)
@@ -179,40 +223,51 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
 
     func logoutVisitor() {
         vault.delete(key: Self.visitorSessionKey)
+        visitorSessionRevision = UUID()
         visitorSession = nil
         setNotice("访客已退出")
     }
 
     func verifyWebVPNSession() async -> Bool {
-        let revision = sessionRevision
-        if let refreshTask {
-            let result = await refreshTask.value
-            return sessionRevision == revision && result
+        let identityRevision = sessionIdentityRevision
+        for _ in 0..<2 {
+            let revision = sessionRevision
+            if let refreshTask {
+                let result = await refreshTask.value
+                if sessionRevision == revision { return result }
+                if sessionIdentityRevision == identityRevision { continue }
+                return false
+            }
+            guard let session = webVPNSession, isWebVPNAuthenticated else {
+                setNotice("请先登录 WebVPN", error: true)
+                return false
+            }
+            lastRefreshAttemptAt = Date()
+            isRefreshing = true
+            let task = Task { [weak self] in
+                guard let self else { return false }
+                return await self.refreshSession(session, revision: revision)
+            }
+            refreshTask = task
+            let result = await task.value
+            guard sessionRevision == revision else {
+                if sessionIdentityRevision == identityRevision { continue }
+                return false
+            }
+            refreshTask = nil
+            isRefreshing = false
+            lastRefreshSucceeded = result
+            if !result {
+                lastRefreshAttemptAt = Date()
+            }
+            return result
         }
-        guard let session = webVPNSession, isWebVPNAuthenticated else {
-            setNotice("请先登录 WebVPN", error: true)
-            return false
-        }
-        lastRefreshAttemptAt = Date()
-        isRefreshing = true
-        let task = Task { [weak self] in
-            guard let self else { return false }
-            return await self.refreshSession(session, revision: revision)
-        }
-        refreshTask = task
-        let result = await task.value
-        guard sessionRevision == revision else { return false }
-        refreshTask = nil
-        isRefreshing = false
-        lastRefreshSucceeded = result
-        return result
+        return false
     }
 
     func refreshWebVPNSessionIfNeeded() async -> Bool {
-        if let refreshTask {
-            let revision = sessionRevision
-            let result = await refreshTask.value
-            return sessionRevision == revision && result
+        if refreshTask != nil {
+            return await verifyWebVPNSession()
         }
         guard let session = webVPNSession, isWebVPNAuthenticated else { return false }
         let now = Date()
@@ -222,7 +277,8 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
                 return lastRefreshSucceeded
             }
         }
-        if let refreshedAt = session.lastRefreshedAt,
+        if lastRefreshAttemptAt == nil || lastRefreshSucceeded,
+           let refreshedAt = session.lastRefreshedAt,
            now.timeIntervalSince(refreshedAt) < Self.refreshInterval {
             return true
         }
@@ -230,20 +286,31 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
     }
 
     func updateWebVPNCookieIfRefreshed(_ newCookieHeader: String) {
+        updateWebVPNCookieIfRefreshed(newCookieHeader, expectedRevision: webVPNCookieRevision)
+    }
+
+    func updateWebVPNCookieIfRefreshed(_ newCookieHeader: String, expectedRevision: UUID) {
+        guard webVPNCookieRevision == expectedRevision else { return }
         guard var session = webVPNSession else { return }
         let cookieHeader = WebVPNClient.normalizeCookieHeader(newCookieHeader)
         guard !cookieHeader.isEmpty, cookieHeader != session.cookieHeader else { return }
         session.cookieHeader = cookieHeader
         session.lastRefreshedAt = Date()
+        if let pending = pendingCASCookieHeader, pending.identityRevision == sessionIdentityRevision {
+            session.casCookieHeader = pending.header
+        }
         do {
             try vault.save(session, key: Self.webVPNSessionKey)
+            pendingCASCookieHeader = nil
             sessionRevision = UUID()
+            webVPNCookieRevision = UUID()
             refreshTask?.cancel()
             refreshTask = nil
             isRefreshing = false
             lastRefreshAttemptAt = nil
             lastRefreshSucceeded = false
             lastRefreshFailedDueToNetwork = false
+            invalidateHealthCheck()
             webVPNSession = session
         } catch {
             setNotice("WebVPN 会话保存失败，请重试", error: true)
@@ -293,6 +360,7 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
     }
 
     private func refreshSession(_ session: WebVPNSession, revision: UUID) async -> Bool {
+        let credRevision = casCredentialRevision
         let result = await client.probeSession(session)
         guard sessionRevision == revision, !Task.isCancelled else { return false }
         switch result {
@@ -303,10 +371,25 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
                 setNotice("WebVPN 会话校验失败，请重新登录", error: true)
                 return false
             }
+            // Preserve the latest in-memory CAS cookie so a routine WebVPN probe
+            // never overwrites a newer CAS cookie written concurrently.
+            if let pending = pendingCASCookieHeader, pending.identityRevision == sessionIdentityRevision {
+                refreshedSession.casCookieHeader = pending.header
+            } else if let currentCAS = webVPNSession?.casCookieHeader, !currentCAS.isEmpty {
+                refreshedSession.casCookieHeader = currentCAS
+            }
+            if (refreshedSession.username ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let currentUser = webVPNSession?.username, !currentUser.isEmpty {
+                refreshedSession.username = currentUser
+            }
             refreshedSession.lastRefreshedAt = Date()
             do {
                 try vault.save(refreshedSession, key: Self.webVPNSessionKey)
+                if pendingCASCookieHeader?.identityRevision == sessionIdentityRevision {
+                    pendingCASCookieHeader = nil
+                }
                 if refreshedSession.cookieHeader != webVPNSession?.cookieHeader {
+                    webVPNCookieRevision = UUID()
                     invalidateHealthCheck()
                 }
                 webVPNSession = refreshedSession
@@ -323,34 +406,66 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
             // encrypted CAS credential) instead of dropping straight to QR login.
             setNotice("WebVPN 会话已过期，正在自动重登…")
             let cas = CASReauthClient()
-            switch await cas.renewWebVPNSessionResult(existing: session, credential: casCredential) {
-            case .renewed(let renewed):
-                guard sessionRevision == revision, !Task.isCancelled else { return false }
-                do {
-                    try vault.save(renewed, key: Self.webVPNSessionKey)
-                    invalidateHealthCheck()
-                    webVPNSession = renewed
-                    lastRefreshSucceeded = true
-                    setNotice("WebVPN 会话已自动续期")
-                    return true
-                } catch {
-                    setNotice("WebVPN 会话保存失败，请重试", error: true)
+            var renewalSession = effectiveWebVPNSession(webVPNSession ?? session)
+            var cookieRevision = casCookieRevision
+            for attempt in 0..<2 {
+                switch await cas.renewWebVPNSessionResult(existing: renewalSession, credential: casCredential) {
+                case .renewed(var renewed):
+                    guard sessionRevision == revision,
+                          casCredentialRevision == credRevision,
+                          !Task.isCancelled else { return false }
+                    let preservedNewerCAS = casCookieRevision != cookieRevision
+                    let stagedHeader = (pendingCASCookieHeader?.identityRevision == sessionIdentityRevision ? pendingCASCookieHeader?.header : nil)
+                    let previousEffectiveCAS = stagedHeader ?? webVPNSession?.casCookieHeader
+                    if preservedNewerCAS,
+                       let currentCAS = previousEffectiveCAS,
+                       !currentCAS.isEmpty {
+                        renewed.casCookieHeader = currentCAS
+                    }
+                    do {
+                        try vault.save(renewed, key: Self.webVPNSessionKey)
+                        pendingCASCookieHeader = nil
+                        if !preservedNewerCAS && renewed.casCookieHeader != previousEffectiveCAS {
+                            casCookieRevision = UUID()
+                        }
+                        webVPNCookieRevision = UUID()
+                        invalidateHealthCheck()
+                        webVPNSession = renewed
+                        lastRefreshSucceeded = true
+                        setNotice("WebVPN 会话已自动续期")
+                        return true
+                    } catch {
+                        setNotice("WebVPN 会话保存失败，请重试", error: true)
+                        return false
+                    }
+                case .networkError:
+                    guard sessionRevision == revision, !Task.isCancelled else { return false }
+                    lastRefreshFailedDueToNetwork = true
+                    setNotice("WebVPN 自动续期暂未完成，请检查网络后重试", error: true)
+                    return false
+                case .failed:
+                    guard sessionRevision == revision,
+                          casCredentialRevision == credRevision,
+                          !Task.isCancelled else { return false }
+                    if casCookieRevision != cookieRevision {
+                        if attempt == 0 {
+                            renewalSession = effectiveWebVPNSession(webVPNSession ?? renewalSession)
+                            cookieRevision = casCookieRevision
+                            continue
+                        }
+                        return false
+                    }
+                    vault.delete(key: Self.webVPNSessionKey)
+                    sessionIdentityRevision = UUID()
+                    pendingCASCookieHeader = nil
+                    invalidateSessionWork()
+                    webVPNSession = nil
+                    webVPNHealth = .warning("WebVPN 登录已过期")
+                    setNotice("WebVPN 登录已过期，请重新扫码登录", error: true)
                     return false
                 }
-            case .networkError:
-                guard sessionRevision == revision, !Task.isCancelled else { return false }
-                lastRefreshFailedDueToNetwork = true
-                setNotice("WebVPN 自动续期暂未完成，请检查网络后重试", error: true)
-                return false
-            case .failed:
-                guard sessionRevision == revision, !Task.isCancelled else { return false }
-                vault.delete(key: Self.webVPNSessionKey)
-                invalidateSessionWork()
-                webVPNSession = nil
-                webVPNHealth = .warning("WebVPN 登录已过期")
-                setNotice("WebVPN 登录已过期，请重新扫码登录", error: true)
-                return false
             }
+            return false
         case .networkError:
             lastRefreshFailedDueToNetwork = true
             setNotice("WebVPN 会话校验暂未完成，请稍后重试", error: true)
@@ -358,8 +473,19 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
         }
     }
 
-    private func invalidateSessionWork() {
+    private func effectiveWebVPNSession(_ base: WebVPNSession) -> WebVPNSession {
+        var effective = base
+        if let pending = pendingCASCookieHeader, pending.identityRevision == sessionIdentityRevision {
+            effective.casCookieHeader = pending.header
+        }
+        return effective
+    }
+
+    private func invalidateSessionWork(invalidateCookie: Bool = true) {
         sessionRevision = UUID()
+        if invalidateCookie {
+            webVPNCookieRevision = UUID()
+        }
         refreshTask?.cancel()
         refreshTask = nil
         isRefreshing = false
