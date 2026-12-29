@@ -1096,7 +1096,7 @@ struct LibraryView: View {
                     candidateSeats: candidates,
                     allowSameRoomFallback: allowSameRoomFallback
                 )
-                libraryStore.setNotice("已保存 \(created.count) 段 00:00 并行抢座计划")
+                libraryStore.setNotice("已保存 \(created.count) 段 00:00 连续抢座计划（同一账号逐段自动提交）")
             } else {
                 _ = try libraryStore.scheduleSeatPlan(
                     roomId: room.id,

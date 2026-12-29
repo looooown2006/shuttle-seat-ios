@@ -47,6 +47,11 @@ final class LibraryStore: ObservableObject {
     private var prefetchedKeys: [String: LibraryPublicKey] = [:]
     private var activeSubmissionCount = 0
     private var previousPendingState = false
+    /// Only one scheduled plan for the signed-in account may be submitting at a
+    /// time. The official API rejects a second reservation while the previous
+    /// one for the same account is still settling, so back-to-back segments are
+    /// queued instead of fired concurrently.
+    private var activeSeatSubmissionPlanId: String?
 
     private struct PersistedState: Codable {
         var plans: [LibraryPlan]
@@ -343,10 +348,17 @@ final class LibraryStore: ObservableObject {
     }
     private func tickScheduler() {
         let now = Date().addingTimeInterval(serverClockOffsetSeconds)
+        var startedOne = false
         for plan in plans where plan.status == .scheduled || plan.status == .prewarming {
             let remaining = plan.plannedOpeningAt.timeIntervalSince(now)
             if remaining <= 120 && plan.status == .scheduled { prewarm(planId: plan.id) }
-            if remaining <= -0.05 && !runningPlanIds.contains(plan.id) { run(planId: plan.id) }
+            // Same account: serialize submissions so multi-segment plans do not
+            // race each other into "已有预约" rejections at 00:00. Prewarming for
+            // the remaining segments still runs; only `run` is queued.
+            if !startedOne, remaining <= -0.05, !runningPlanIds.contains(plan.id), activeSeatSubmissionPlanId == nil {
+                run(planId: plan.id)
+                startedOne = true
+            }
         }
     }
     private func prewarm(planId: String) {
@@ -368,6 +380,7 @@ final class LibraryStore: ObservableObject {
     }
     private func run(planId: String) {
         guard runningPlanIds.insert(planId).inserted, let index = plans.firstIndex(where: { $0.id == planId }) else { return }
+        activeSeatSubmissionPlanId = planId
         plans[index].status = .running; plans[index].statusMessage = "执行中"; persist(); notifyPendingChange()
         let plan = plans[index]
         Task {
@@ -388,7 +401,11 @@ final class LibraryStore: ObservableObject {
             }
             append(record)
             if let current = plans.firstIndex(where: { $0.id == planId }) { plans[current].status = record.success ? .completed : .failed; plans[current].statusMessage = record.message }
-            runningPlanIds.remove(planId); prefetchedKeys.removeValue(forKey: planId); prewarmTasks.removeValue(forKey: planId); persist(); notifyPendingChange()
+            runningPlanIds.remove(planId); prefetchedKeys.removeValue(forKey: planId); prewarmTasks.removeValue(forKey: planId)
+            if activeSeatSubmissionPlanId == planId { activeSeatSubmissionPlanId = nil }
+            persist(); notifyPendingChange()
+            // Let the next queued segment start immediately instead of waiting for the timer tick.
+            tickScheduler()
             await refreshMyReservations()
         }
     }
@@ -403,6 +420,24 @@ final class LibraryStore: ObservableObject {
         isSubmitting = activeSubmissionCount > 0
     }
 
+    /// Official reservation endpoint rejects a second request while the previous
+    /// one for the same account is still settling, or when the account already
+    /// has a reservation in the same window. When booking several segments for
+    /// one account, retry the same candidate briefly before giving up.
+    static func isTransientExistingReservation(_ error: Error) -> Bool {
+        guard let libraryError = error as? LibraryError else { return false }
+        let message: String
+        switch libraryError {
+        case .apiError(_, let value), .seatUnavailable(let value): message = value
+        default: return false
+        }
+        let keywords = ["已有预约", "已经有预约", "已有有效预约", "已存在预约", "已有未结束", "已有未完成", "操作频繁", "请求过于频繁", "稍后再试"]
+        return keywords.contains { message.contains($0) }
+    }
+
+    private static let transientReservationRetryLimit = 4
+    private static let transientReservationRetryDelayNanoseconds: UInt64 = 350_000_000
+
     private func executeSeat(roomId: Int, roomName: String, labName: String, date: String, startTime: String, endTime: String, candidates: [LibrarySeatCandidate], allowFallback: Bool, memo: String, planId: String?, publicKey: LibraryPublicKey?) async -> LibraryExecutionRecord {
         beginSubmission(); defer { endSubmission() }
         let beginTimestamp = Self.formatTimestamp(date: date, time: startTime)
@@ -414,24 +449,53 @@ final class LibraryStore: ObservableObject {
             var lastConflict = "预约冲突"
             for candidate in candidates {
                 tried.insert(candidate.devId)
-                do {
-                    if key == nil { key = try await client.fetchPublicKey(cookieHeader: auth.cookieHeader, token: auth.user.token).key }
-                    let response = try await client.reserveSeat(accNo: auth.user.accNo, devId: candidate.devId, beginTime: beginTimestamp, endTime: endTimestamp, memo: memo, publicKey: key, cookieHeader: auth.cookieHeader, token: auth.user.token)
-                    return makeRecord(planId: planId, kind: .seat, date: date, start: startTime, end: endTime, room: roomName, assigned: candidate.devName, success: true, uuid: response.uuid, message: response.message, reason: "优先座位")
-                } catch let error as LibraryError where error.isRetryableSeatConflict { lastConflict = error.localizedDescription }
-                catch { return makeRecord(planId: planId, kind: .seat, date: date, start: startTime, end: endTime, room: roomName, assigned: candidate.devName, success: false, message: error.localizedDescription) }
+                var retries = 0
+                while true {
+                    do {
+                        if key == nil { key = try await client.fetchPublicKey(cookieHeader: auth.cookieHeader, token: auth.user.token).key }
+                        let response = try await client.reserveSeat(accNo: auth.user.accNo, devId: candidate.devId, beginTime: beginTimestamp, endTime: endTimestamp, memo: memo, publicKey: key, cookieHeader: auth.cookieHeader, token: auth.user.token)
+                        return makeRecord(planId: planId, kind: .seat, date: date, start: startTime, end: endTime, room: roomName, assigned: candidate.devName, success: true, uuid: response.uuid, message: response.message, reason: "优先座位")
+                    } catch let error as LibraryError where error.isRetryableSeatConflict {
+                        lastConflict = error.localizedDescription
+                        break
+                    } catch let error as LibraryError where Self.isTransientExistingReservation(error) && retries < Self.transientReservationRetryLimit {
+                        // Previous segment for this account may still be settling.
+                        retries += 1
+                        try? await Task.sleep(nanoseconds: Self.transientReservationRetryDelayNanoseconds)
+                        if Task.isCancelled {
+                            return makeRecord(planId: planId, kind: .seat, date: date, start: startTime, end: endTime, room: roomName, assigned: candidate.devName, success: false, message: "已取消")
+                        }
+                        continue
+                    } catch {
+                        return makeRecord(planId: planId, kind: .seat, date: date, start: startTime, end: endTime, room: roomName, assigned: candidate.devName, success: false, message: error.localizedDescription)
+                    }
+                }
             }
             if allowFallback {
                 let fresh = try await client.fetchSeats(roomId: roomId, date: date, cookieHeader: auth.cookieHeader, token: auth.user.token)
                 let anchor = candidates.first
                 let fallback = LibraryOpeningRule.nearestFallbackSeats(from: fresh, excludingDevIds: tried, anchorX: anchor?.xPercent, anchorY: anchor?.yPercent, anchorName: anchor?.devName, beginTime: beginTimestamp, endTime: endTimestamp)
                 for seat in fallback.prefix(4) {
-                    do {
-                        if key == nil { key = try await client.fetchPublicKey(cookieHeader: auth.cookieHeader, token: auth.user.token).key }
-                        let response = try await client.reserveSeat(accNo: auth.user.accNo, devId: seat.devId, beginTime: beginTimestamp, endTime: endTimestamp, memo: memo, publicKey: key, cookieHeader: auth.cookieHeader, token: auth.user.token)
-                        return makeRecord(planId: planId, kind: .seat, date: date, start: startTime, end: endTime, room: roomName, assigned: seat.devName, success: true, uuid: response.uuid, message: response.message, fallback: true, reason: "同室最近空位")
-                    } catch let error as LibraryError where error.isRetryableSeatConflict { lastConflict = error.localizedDescription }
-                    catch { return makeRecord(planId: planId, kind: .seat, date: date, start: startTime, end: endTime, room: roomName, assigned: seat.devName, success: false, message: error.localizedDescription, fallback: true, reason: "同室最近空位") }
+                    var retries = 0
+                    while true {
+                        do {
+                            if key == nil { key = try await client.fetchPublicKey(cookieHeader: auth.cookieHeader, token: auth.user.token).key }
+                            let response = try await client.reserveSeat(accNo: auth.user.accNo, devId: seat.devId, beginTime: beginTimestamp, endTime: endTimestamp, memo: memo, publicKey: key, cookieHeader: auth.cookieHeader, token: auth.user.token)
+                            return makeRecord(planId: planId, kind: .seat, date: date, start: startTime, end: endTime, room: roomName, assigned: seat.devName, success: true, uuid: response.uuid, message: response.message, fallback: true, reason: "同室最近空位")
+                        } catch let error as LibraryError where error.isRetryableSeatConflict {
+                            lastConflict = error.localizedDescription
+                            break
+                        } catch let error as LibraryError where Self.isTransientExistingReservation(error) && retries < Self.transientReservationRetryLimit {
+                            retries += 1
+                            try? await Task.sleep(nanoseconds: Self.transientReservationRetryDelayNanoseconds)
+                            if Task.isCancelled {
+                                return makeRecord(planId: planId, kind: .seat, date: date, start: startTime, end: endTime, room: roomName, assigned: seat.devName, success: false, message: "已取消", fallback: true, reason: "同室最近空位")
+                            }
+                            continue
+                        } catch {
+                            return makeRecord(planId: planId, kind: .seat, date: date, start: startTime, end: endTime, room: roomName, assigned: seat.devName, success: false, message: error.localizedDescription, fallback: true, reason: "同室最近空位")
+                        }
+                    }
                 }
             }
             return makeRecord(planId: planId, kind: .seat, date: date, start: startTime, end: endTime, room: roomName, assigned: "", success: false, message: lastConflict)
