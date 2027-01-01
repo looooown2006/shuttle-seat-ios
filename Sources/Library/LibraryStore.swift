@@ -260,8 +260,22 @@ final class LibraryStore: ObservableObject {
     func bookSeatSegmentsNow(roomId: Int, roomName: String, labName: String, date: String, segments: [LibraryTimeSegment], candidateSeats: [LibrarySeatCandidate], allowSameRoomFallback: Bool, memo: String = "") async -> [LibraryExecutionRecord] {
         guard !segments.isEmpty else { return [] }
         var results: [LibraryExecutionRecord] = []
+        var pinnedSeat: LibrarySeatCandidate?
         for segment in segments {
-            let record = await executeSeat(roomId: roomId, roomName: roomName, labName: labName, date: date, startTime: segment.startTime, endTime: segment.endTime, candidates: candidateSeats, allowFallback: allowSameRoomFallback, memo: memo, planId: nil, publicKey: nil)
+            let orderedCandidates: [LibrarySeatCandidate]
+            if let pinned = pinnedSeat {
+                orderedCandidates = [pinned] + candidateSeats.filter { $0.devId != pinned.devId }
+            } else {
+                orderedCandidates = candidateSeats
+            }
+            let record = await executeSeat(roomId: roomId, roomName: roomName, labName: labName, date: date, startTime: segment.startTime, endTime: segment.endTime, candidates: orderedCandidates, allowFallback: allowSameRoomFallback, memo: memo, planId: nil, publicKey: nil)
+            if pinnedSeat == nil, record.success, !record.assignedName.isEmpty {
+                if let matched = candidateSeats.first(where: { $0.devName == record.assignedName }) {
+                    pinnedSeat = matched
+                } else if let matchedSeat = seats.first(where: { $0.roomId == roomId && $0.devName == record.assignedName }) {
+                    pinnedSeat = LibrarySeatCandidate(devId: matchedSeat.devId, devName: matchedSeat.devName, xPercent: matchedSeat.xPercent, yPercent: matchedSeat.yPercent)
+                }
+            }
             append(record)
             results.append(record)
         }

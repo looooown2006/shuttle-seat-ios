@@ -115,6 +115,10 @@ final class WebVPNTests: XCTestCase {
             WebVPNClient.mergeCookies(existing: existing, setCookieHeaders: setCookies),
             "b=22; c=3; d=4"
         )
+        XCTAssertEqual(
+            WebVPNClient.mergeCookies(existing: "b=22; c=3", setCookieHeaders: ["b=; Path=/"]),
+            "c=3"
+        )
     }
 
     func testIsAuthenticatedWebVPNURL() {

@@ -288,7 +288,8 @@ final class WebVPNClient {
                           parts[0].trimmingCharacters(in: .whitespaces).lowercased() == "max-age" else { return nil }
                     return Int(parts[1].trimmingCharacters(in: .whitespaces))
                 }.last
-                let expired = maxAge.map { $0 <= 0 } ?? (parsed?.expiresDate.map { $0 <= Date() } ?? false)
+                let value = String(pair[pair.index(after: separator)...])
+                let expired = value.isEmpty || (maxAge.map { $0 <= 0 } ?? (parsed?.expiresDate.map { $0 <= Date() } ?? false))
                 pairs.removeAll { $0.hasPrefix(name + "=") }
                 if !expired { pairs.append(pair) }
             }

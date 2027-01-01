@@ -25,6 +25,9 @@ struct ShuttleSeatApp: App {
             }
         }
         booking.setExternalKeepAliveNeeded(auth.isUnlocked && library.hasPendingScheduledPlan)
+        webVPN.allowBackgroundRefresh = { [weak auth, weak booking] in
+            (auth?.isUnlocked ?? false) && (booking?.isBackgroundKeepAliveRunning ?? false)
+        }
 
         _authStore = StateObject(wrappedValue: auth)
         _webVPNStore = StateObject(wrappedValue: webVPN)

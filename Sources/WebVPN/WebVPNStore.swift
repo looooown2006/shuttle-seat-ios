@@ -24,6 +24,7 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
     private static let casCredentialKey = "credentials:cas-auto-login"
     private static let refreshInterval: TimeInterval = 5 * 60
     private static let networkRetryCooldown: TimeInterval = 15
+    var allowBackgroundRefresh: (() -> Bool)?
     private var keepAliveTimer: Timer?
     private var refreshTask: Task<Bool, Never>?
     private(set) var sessionRevision = UUID()
@@ -64,7 +65,8 @@ final class WebVPNStore: ObservableObject, WebVPNAuthProviding {
         if autoKeepAlive {
             keepAliveTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, UIApplication.shared.applicationState == .active else { return }
+                    guard let self,
+                          UIApplication.shared.applicationState == .active || (self.allowBackgroundRefresh?() ?? false) else { return }
                     _ = await self.refreshWebVPNSessionIfNeeded()
                 }
             }
